@@ -1349,13 +1349,45 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
         const essayQuestions = activePackage.questions.filter((q) => q.type === 'essay');
         let aiEssayEvaluations = {};
 
-        if (essayQuestions.length > 0 && geminiApiKey) {
+        // 1. Evaluasi instan di perangkat dulu untuk jawaban kosong & jawaban yang jelas sama (angka/huruf/kunci)
+        const needsAiEssays = [];
+        essayQuestions.forEach((q) => {
+          const rawUser = (answers[q.id] || '').trim();
+          const rawExpected = (q.sampleAnswer || q.correctAnswer || '').trim();
+          const cleanUser = rawUser.toLowerCase().replace(/[.!?,]/g, '');
+          const cleanExpected = rawExpected.toLowerCase().replace(/[.!?,]/g, '');
+
+          if (!rawUser) {
+            aiEssayEvaluations[q.id] = {
+              id: q.id,
+              score: 0,
+              isCorrect: false,
+              feedback: 'Belum dijawab, yuk baca pembahasan langkah demi langkah di bawah!'
+            };
+            return;
+          }
+
+          if (isEquivalentEssayAnswer(rawUser, rawExpected) || (cleanUser.length > 0 && cleanUser === cleanExpected)) {
+            aiEssayEvaluations[q.id] = {
+              id: q.id,
+              score: 100,
+              isCorrect: true,
+              feedback: 'Hebat sekali! Jawabanmu tepat dan sesuai dengan kunci jawaban!'
+            };
+            return;
+          }
+
+          needsAiEssays.push(q);
+        });
+
+        // 2. Hanya panggil Gemini AI untuk esai yang butuh penilaian semantik, dengan timeout cepat 4 detik
+        if (needsAiEssays.length > 0 && geminiApiKey) {
           try {
-            const essayPayloadList = essayQuestions.map((q) => ({
+            const essayPayloadList = needsAiEssays.map((q) => ({
               id: q.id,
               question: q.question,
               expectedAnswer: q.sampleAnswer || q.correctAnswer,
-              studentAnswer: (answers[q.id] || '').trim() || '(Tidak dijawab)'
+              studentAnswer: (answers[q.id] || '').trim()
             }));
 
             const payload = {
@@ -1363,7 +1395,7 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
                 {
                   parts: [
                     {
-                      text: `Evaluasi jawaban esai siswa Kelas ${activePackage.grade} SD berikut ini:\n${JSON.stringify(
+                      text: `Evaluasi jawaban esai siswa Kelas ${activePackage.grade} SD:\n${JSON.stringify(
                         essayPayloadList
                       )}`
                     }
@@ -1373,12 +1405,13 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
               systemInstruction: {
                 parts: [
                   {
-                    text: 'Kamu adalah guru SD yang ramah, bijaksana, dan sangat menyemangati anak-anak. Nilai jawaban esai siswa secara adil: jika jawaban hanya berbeda penulisan antara angka dan huruf/kata bilangan (misalnya "6" dan "enam", "six" dan "6", "10" dan "sepuluh", atau beda kapitalisasi/tanda baca), WAJIB beri nilai BENAR penuh (skor 100). Beri skor 50-85 jika sebagian benar, 0 jika salah. Tulis feedback singkat ramah anak dalam Bahasa Indonesia.'
+                    text: 'Nilai jawaban esai siswa SD secara adil: jika hanya beda penulisan angka dan huruf/kata bilangan (misal "6" dan "enam"), beri skor 100. Beri skor 50-85 jika sebagian benar, 0 jika salah. Tulis feedback singkat 1 kalimat ramah anak dalam Bahasa Indonesia.'
                   }
                 ]
               },
               generationConfig: {
                 responseMimeType: 'application/json',
+                thinkingConfig: { thinkingBudget: 0 },
                 responseSchema: {
                   type: 'ARRAY',
                   items: {
@@ -1395,16 +1428,30 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
               }
             };
 
-            const result = await fetchGeminiWithRetry(geminiApiKey, payload);
-            const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text;
-            if (rawText) {
-              JSON.parse(rawText).forEach((item) => {
-                aiEssayEvaluations[item.id] = item;
-              });
+            const controller = new AbortController();
+            const fastTimeout = setTimeout(() => controller.abort(), 4000);
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`;
+            const response = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+              signal: controller.signal
+            });
+            clearTimeout(fastTimeout);
+
+            if (response.ok) {
+              const result = await response.json();
+              const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+              if (rawText) {
+                JSON.parse(rawText).forEach((item) => {
+                  aiEssayEvaluations[item.id] = item;
+                });
+              }
             }
           } catch (e) {}
         }
 
+        // 3. Fallback instan jika AI tidak dipakai atau melewati batas waktu 4 detik
         essayQuestions.forEach((q) => {
           if (!aiEssayEvaluations[q.id]) {
             const rawUser = (answers[q.id] || '').trim();
@@ -1495,7 +1542,7 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
         if (finalScore > prevBest) {
           const updatedPkg = { ...basePkg, bestScore: finalScore };
           setPackages((prev) => prev.map((p) => (p.id === basePkg.id ? updatedPkg : p)));
-          await savePackageToCloud(updatedPkg);
+          savePackageToCloud(updatedPkg);
         }
 
         setGradingResults({
