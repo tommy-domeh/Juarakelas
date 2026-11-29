@@ -1014,6 +1014,7 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
 Buat SET SOAL BARU (variasi baru) yang menguji indikator & topik yang sama dengan paket soal sebelumnya untuk Kelas ${pkg.grade} SD (Semester ${pkg.semester}), namun gunakan kalimat soal, angka, nama tokoh, atau contoh cerita yang segar & berbeda agar anak tidak sekadar menghafal jawaban lama.
 - Pertahankan jumlah Pilihan Ganda ("pg") dan Esai ("essay") yang sama persis.
 - Pilihan Ganda wajib 4 opsi ("A", "B", "C", "D"). Esai kosongkan "options" ([]).
+- PENTING UNTUK SOAL ESAI: Buat soal esai yang MUDAH DIKETIK anak SD di keyboard HP/iPad (isian singkat, satu kata/angka hasil akhir, atau 1 kalimat pendek mendatar). DILARANG meminta siswa menggambar, membuat tabel, atau menulis cara bersusun/porogapit yang sulit diketik di layar sentuh.
 - Field "explanation" (maksimal 2-3 kalimat) dan "trapWarning" (maksimal 1-2 kalimat) wajib ramah anak dalam Bahasa Indonesia.`;
 
         const simplifiedReference = pkg.questions.map((q, i) => ({
@@ -1209,6 +1210,7 @@ Buat SET SOAL BARU (variasi baru) yang menguji indikator & topik yang sama denga
 Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} soal Esai / Isian Singkat (type: "essay") sesuai indikator kisi-kisi untuk Kelas ${genGrade} SD (Semester ${genSemester}).
 - Untuk Pilihan Ganda ("pg"), isi 4 opsi ("A", "B", "C", "D") dan tentukan "correctAnswer".
 - Untuk Esai ("essay"), kosongkan array "options" ([]), isi "correctAnswer" dan "sampleAnswer".
+- PENTING UNTUK SOAL ESAI: Buat soal esai yang MUDAH DIKETIK anak SD di keyboard HP/iPad (isian singkat berupa angka hasil akhir, 1-3 kata, atau 1 kalimat pendek mendatar). DILARANG meminta siswa menggambar, membuat bagan/tabel, atau menuliskan cara bersusun/porogapit yang rumit diketik di keyboard.
 - Field "explanation" (pembahasan singkat & jelas maksimal 2-3 kalimat) dan "trapWarning" (tips singkat maksimal 1-2 kalimat) wajib ramah anak dalam Bahasa Indonesia.`;
 
         const userQuery = `Mata Pelajaran: ${finalSubject}\nJenjang: Kelas ${genGrade} SD - Semester ${genSemester}\n\nISI KISI-KISI:\n${kisiKisiText.slice(0, 18000)}`;
