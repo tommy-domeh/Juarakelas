@@ -17,8 +17,9 @@
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
   <!-- PDF.js untuk membaca file PDF Kisi-Kisi -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
-  <!-- Firebase Compat SDK untuk sinkronisasi cloud antar PC & iPad -->
+  <!-- Firebase Compat SDK untuk sinkronisasi cloud & autentikasi Admin -->
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
   <!-- React & Babel Standalone agar 1 file langsung jalan di Vercel & iPad -->
   <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
@@ -74,24 +75,88 @@
 
     const FIRESTORE_COLLECTION = "juarakelas_packages";
 
+    // Daftar email Admin yang diizinkan mengelola bank soal (kosongkan [] jika semua user Firebase Auth yang dibuat di console diizinkan)
+    const ADMIN_ALLOWED_EMAILS = [];
+
     let firestoreDb = null;
+    let firebaseAuth = null;
     try {
       if (window.firebase) {
         if (!firebase.apps.length) {
           firebase.initializeApp(FIREBASE_CONFIG);
         }
         firestoreDb = firebase.firestore();
+        if (firebase.auth) {
+          firebaseAuth = firebase.auth();
+        }
       }
     } catch (e) {
       firestoreDb = null;
+      firebaseAuth = null;
+    }
+
+    // Sanitasi & validasi struktur paket soal sebelum ditulis ke Firestore
+    function sanitizePackagePayload(pkgObj) {
+      if (!pkgObj || typeof pkgObj !== 'object') return null;
+      const cleanStr = (val, maxLen = 500) =>
+        typeof val === 'string' ? val.replace(/<[^>]*>/g, '').trim().slice(0, maxLen) : '';
+
+      const cleanQuestions = Array.isArray(pkgObj.questions)
+        ? pkgObj.questions.slice(0, 50).map((q, idx) => ({
+            id: cleanStr(q.id || `q_${idx + 1}`, 80),
+            type: q.type === 'essay' ? 'essay' : 'pg',
+            unit: cleanStr(q.unit, 150),
+            visualEmoji: cleanStr(q.visualEmoji, 40),
+            visualCaption: cleanStr(q.visualCaption, 300),
+            question: cleanStr(q.question, 1500),
+            options: Array.isArray(q.options)
+              ? q.options.slice(0, 6).map((opt) => ({
+                  key: cleanStr(opt.key, 5),
+                  text: cleanStr(opt.text, 400)
+                }))
+              : [],
+            correctAnswer: cleanStr(q.correctAnswer, 500),
+            sampleAnswer: cleanStr(q.sampleAnswer || q.correctAnswer, 500),
+            explanation: cleanStr(q.explanation, 1500),
+            trapWarning: cleanStr(q.trapWarning, 800)
+          }))
+        : [];
+
+      if (cleanQuestions.length === 0) return null;
+
+      const sanitized = {
+        id: cleanStr(pkgObj.id, 100),
+        isBuiltin: Boolean(pkgObj.isBuiltin),
+        grade: Math.min(6, Math.max(1, Number(pkgObj.grade) || 2)),
+        semester: Number(pkgObj.semester) === 2 ? 2 : 1,
+        subject: cleanStr(pkgObj.subject, 100) || 'Umum',
+        title: cleanStr(pkgObj.title, 200) || 'Paket Latihan',
+        sourcePdfName: cleanStr(pkgObj.sourcePdfName, 200),
+        createdAt: Number(pkgObj.createdAt) || Date.now(),
+        bestScore:
+          pkgObj.bestScore === null || pkgObj.bestScore === undefined
+            ? null
+            : Math.min(100, Math.max(0, Number(pkgObj.bestScore) || 0)),
+        questions: cleanQuestions
+      };
+
+      if (Array.isArray(pkgObj.variationQuestions) && pkgObj.variationQuestions.length > 0) {
+        sanitized.variationQuestions = pkgObj.variationQuestions.slice(0, 50);
+      }
+
+      return sanitized;
     }
 
     async function savePackageToCloud(pkgObj) {
       if (!firestoreDb) {
         return { ok: false, reason: "SDK Firebase belum termuat di browser" };
       }
+      const cleanPayload = sanitizePackagePayload(pkgObj);
+      if (!cleanPayload) {
+        return { ok: false, reason: "Format paket soal tidak valid" };
+      }
       try {
-        await firestoreDb.collection(FIRESTORE_COLLECTION).doc(pkgObj.id).set(pkgObj);
+        await firestoreDb.collection(FIRESTORE_COLLECTION).doc(cleanPayload.id).set(cleanPayload);
         return { ok: true };
       } catch (e) {
         const errCode = e?.code || "unknown";
@@ -499,25 +564,28 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
       const [activeView, setActiveView] = useState('library');
       const [xpStars, setXpStars] = useState(() => Number(localStorage.getItem('jk_xp') || 150));
 
-      // API Key & Admin Security
-      const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('jk_gemini_key') || '');
-      const [adminPassword, setAdminPassword] = useState(() => localStorage.getItem('jk_admin_pwd') || '1234');
-      const [isAdminUnlocked, setIsAdminUnlocked] = useState(false);
+      // API Key & Firebase Admin Authentication (tanpa password/kode hardcoded)
+      const [rememberApiKeyDevice, setRememberApiKeyDevice] = useState(
+        () => localStorage.getItem('jk_remember_key') === 'true'
+      );
+      const [geminiApiKey, setGeminiApiKey] = useState(
+        () => sessionStorage.getItem('jk_gemini_key') || localStorage.getItem('jk_gemini_key') || ''
+      );
+      const [adminUser, setAdminUser] = useState(null);
+      const isAdminUnlocked = Boolean(adminUser);
 
       // Modals
       const [showAdminLoginModal, setShowAdminLoginModal] = useState(false);
+      const [adminEmailInput, setAdminEmailInput] = useState('');
       const [loginPasswordInput, setLoginPasswordInput] = useState('');
       const [loginErrorMsg, setLoginErrorMsg] = useState('');
-      const [showResetPwdMode, setShowResetPwdMode] = useState(false);
-      const [recoveryCodeInput, setRecoveryCodeInput] = useState('');
-      const [resetNewPwdInput, setResetNewPwdInput] = useState('');
+      const [isAuthenticatingAdmin, setIsAuthenticatingAdmin] = useState(false);
 
       const [showSettingsModal, setShowSettingsModal] = useState(false);
       const [tempApiKeyInput, setTempApiKeyInput] = useState('');
+      const [tempRememberKey, setTempRememberKey] = useState(false);
       const [showApiKeyPlain, setShowApiKeyPlain] = useState(false);
-      const [newAdminPwdInput, setNewAdminPwdInput] = useState('');
-      const [confirmAdminPwdInput, setConfirmAdminPwdInput] = useState('');
-      const [pwdChangeMessage, setPwdChangeMessage] = useState(null);
+      const [copiedRulesNotice, setCopiedRulesNotice] = useState(false);
 
       // Modal Pilihan Versi Latihan (Soal Lama vs Soal Baru)
       const [packageChoiceModal, setPackageChoiceModal] = useState(null);
@@ -754,6 +822,29 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
         } catch (e) {}
       }, [packages]);
 
+      // Pantau status login Firebase Authentication secara real-time
+      useEffect(() => {
+        if (!firebaseAuth) return;
+        const unsubscribeAuth = firebaseAuth.onAuthStateChanged((user) => {
+          if (user) {
+            const emailLower = (user.email || '').toLowerCase();
+            if (
+              ADMIN_ALLOWED_EMAILS.length > 0 &&
+              !ADMIN_ALLOWED_EMAILS.map((e) => e.toLowerCase()).includes(emailLower)
+            ) {
+              firebaseAuth.signOut();
+              setAdminUser(null);
+              setLoginErrorMsg(`Akun ${user.email} tidak terdaftar sebagai Admin.`);
+              return;
+            }
+            setAdminUser(user);
+          } else {
+            setAdminUser(null);
+          }
+        });
+        return () => unsubscribeAuth();
+      }, []);
+
       // =======================================================================
       // REAL-TIME LISTENER FIREBASE FIRESTORE (PC <-> iPAD)
       // =======================================================================
@@ -830,1591 +921,626 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
       const handleOpenAdminButton = () => {
         if (isAdminUnlocked) {
           setTempApiKeyInput(geminiApiKey);
+          setTempRememberKey(rememberApiKeyDevice);
           setShowApiKeyPlain(false);
-          setNewAdminPwdInput('');
-          setConfirmAdminPwdInput('');
-          setPwdChangeMessage(null);
+          setCopiedRulesNotice(false);
           openModalWithHistory(setShowSettingsModal);
         } else {
+          setAdminEmailInput('');
           setLoginPasswordInput('');
           setLoginErrorMsg('');
-          setShowResetPwdMode(false);
-          setRecoveryCodeInput('');
-          setResetNewPwdInput('');
           openModalWithHistory(setShowAdminLoginModal);
         }
       };
 
-      const handleSubmitAdminLogin = (e) => {
+      const handleGoogleAdminLogin = async () => {
+        if (!firebaseAuth) {
+          setLoginErrorMsg('Firebase Auth belum termuat di browser.');
+          return;
+        }
+        setIsAuthenticatingAdmin(true);
+        setLoginErrorMsg('');
+        try {
+          const provider = new firebase.auth.GoogleAuthProvider();
+          const result = await firebaseAuth.signInWithPopup(provider);
+          const emailLower = (result.user?.email || '').toLowerCase();
+          if (
+            ADMIN_ALLOWED_EMAILS.length > 0 &&
+            !ADMIN_ALLOWED_EMAILS.map((e) => e.toLowerCase()).includes(emailLower)
+          ) {
+            await firebaseAuth.signOut();
+            setLoginErrorMsg(`Email ${result.user?.email} bukan email Admin yang diizinkan.`);
+            setIsAuthenticatingAdmin(false);
+            return;
+          }
+          setShowAdminLoginModal(false);
+          triggerToast(`Mode Admin aktif (${result.user?.email})!`, 'success');
+        } catch (err) {
+          setLoginErrorMsg(err?.message || 'Gagal masuk dengan Google.');
+        } finally {
+          setIsAuthenticatingAdmin(false);
+        }
+      };
+
+      const handleSubmitAdminLogin = async (e) => {
         e.preventDefault();
-        if (loginPasswordInput === adminPassword) {
-          setIsAdminUnlocked(true);
+        if (!firebaseAuth) {
+          setLoginErrorMsg('Firebase Auth belum termuat di browser.');
+          return;
+        }
+        setIsAuthenticatingAdmin(true);
+        setLoginErrorMsg('');
+        try {
+          const result = await firebaseAuth.signInWithEmailAndPassword(
+            adminEmailInput.trim(),
+            loginPasswordInput
+          );
+          const emailLower = (result.user?.email || '').toLowerCase();
+          if (
+            ADMIN_ALLOWED_EMAILS.length > 0 &&
+            !ADMIN_ALLOWED_EMAILS.map((e) => e.toLowerCase()).includes(emailLower)
+          ) {
+            await firebaseAuth.signOut();
+            setLoginErrorMsg(`Email ${result.user?.email} bukan email Admin yang diizinkan.`);
+            setIsAuthenticatingAdmin(false);
+            return;
+          }
           setShowAdminLoginModal(false);
           setLoginPasswordInput('');
-          setLoginErrorMsg('');
-          triggerToast('Mode Admin aktif! Sekarang bisa tambah/hapus paket soal.', 'success');
-        } else {
-          setLoginErrorMsg('Password Admin salah. Silakan coba lagi.');
+          triggerToast(`Mode Admin aktif (${result.user?.email})!`, 'success');
+        } catch (err) {
+          setLoginErrorMsg('Email atau password Admin Firebase salah, atau akun belum dibuat di Firebase Console.');
+        } finally {
+          setIsAuthenticatingAdmin(false);
         }
       };
 
-      const handleResetPasswordWithRecovery = (e) => {
-        e.preventDefault();
-        if (recoveryCodeInput.trim().toUpperCase() !== 'TOMMY2026') {
-          setLoginErrorMsg('Kode pemulihan salah! Masukkan kode master yang benar.');
-          return;
+      const handleLockAdmin = async () => {
+        if (firebaseAuth) {
+          try {
+            await firebaseAuth.signOut();
+          } catch (e) {}
         }
-        if (resetNewPwdInput.trim().length < 4) {
-          setLoginErrorMsg('Password baru minimal 4 karakter.');
-          return;
-        }
-        const cleanPwd = resetNewPwdInput.trim();
-        setAdminPassword(cleanPwd);
-        localStorage.setItem('jk_admin_pwd', cleanPwd);
-        setIsAdminUnlocked(true);
-        setShowAdminLoginModal(false);
-        setShowResetPwdMode(false);
-        setLoginErrorMsg('');
-        triggerToast('Password Admin berhasil di-reset dan Mode Admin aktif!', 'success');
-      };
-
-      const handleLockAdmin = () => {
-        setIsAdminUnlocked(false);
+        setAdminUser(null);
         setShowSettingsModal(false);
-        triggerToast('Mode Admin dikunci kembali.', 'info');
+        triggerToast('Berhasil logout & Mode Admin dikunci.', 'info');
       };
 
       const handleSaveSettings = (e) => {
         e.preventDefault();
         const cleanedKey = tempApiKeyInput.trim();
         setGeminiApiKey(cleanedKey);
-        localStorage.setItem('jk_gemini_key', cleanedKey);
+        setRememberApiKeyDevice(tempRememberKey);
 
-        if (newAdminPwdInput.trim().length > 0) {
-          if (newAdminPwdInput.trim().length < 4) {
-            setPwdChangeMessage({ type: 'error', text: 'Password baru minimal 4 karakter.' });
-            return;
+        if (cleanedKey) {
+          sessionStorage.setItem('jk_gemini_key', cleanedKey);
+          if (tempRememberKey) {
+            localStorage.setItem('jk_gemini_key', cleanedKey);
+            localStorage.setItem('jk_remember_key', 'true');
+          } else {
+            localStorage.removeItem('jk_gemini_key');
+            localStorage.setItem('jk_remember_key', 'false');
           }
-          if (newAdminPwdInput !== confirmAdminPwdInput) {
-            setPwdChangeMessage({ type: 'error', text: 'Konfirmasi password baru tidak cocok.' });
-            return;
-          }
-          setAdminPassword(newAdminPwdInput.trim());
-          localStorage.setItem('jk_admin_pwd', newAdminPwdInput.trim());
+        } else {
+          sessionStorage.removeItem('jk_gemini_key');
+          localStorage.removeItem('jk_gemini_key');
+          localStorage.setItem('jk_remember_key', 'false');
         }
 
         setShowSettingsModal(false);
         triggerToast('Pengaturan Admin & Gemini API Key berhasil disimpan!', 'success');
       };
 
-      // Countdown Timer
-      useEffect(() => {
-        if (!timerEnabled || !isTimerRunning || activeView !== 'quiz') return;
-        if (timeLeftSeconds <= 0) {
-          setIsTimerRunning(false);
-          handleFinalizeAndGradeExam();
-          return;
-        }
-        const interval = setInterval(() => {
-          setTimeLeftSeconds((prev) => Math.max(0, prev - 1));
-        }, 1000);
-        return () => clearInterval(interval);
-      }, [timerEnabled, isTimerRunning, timeLeftSeconds, activeView]);
+      const FIRESTORE_RECOMMENDED_RULES = `rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /juarakelas_packages/{docId} {
+      allow read: if true;
+      allow write: if request.auth != null;
+    }
+  }
+}`;
 
-      const formatTime = (secs) => {
-        const m = Math.floor(secs / 60);
-        const s = secs % 60;
-        return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+      const handleCopyFirestoreRules = () => {
+        const tempEl = document.createElement('textarea');
+        tempEl.value = FIRESTORE_RECOMMENDED_RULES;
+        document.body.appendChild(tempEl);
+        tempEl.select();
+        try {
+          document.execCommand('copy');
+          setCopiedRulesNotice(true);
+          setTimeout(() => setCopiedRulesNotice(false), 3000);
+        } catch (e) {}
+        document.body.removeChild(tempEl);
       };
 
-      const handleToggleTimerMode = () => {
-        const next = !timerEnabled;
-        setTimerEnabled(next);
-        if (next) {
-          setTimeLeftSeconds(15 * 60);
-          setIsTimerRunning(true);
-          triggerToast('Mode Pakai Waktu 15 Menit aktif!', 'info');
-        } else {
-          setIsTimerRunning(false);
-          triggerToast('Mode Santai aktif!', 'success');
-        }
-      };
+      const filteredPackages = packages.filter(
+        (p) => Number(p.grade) === Number(selectedGrade) && Number(p.semester) === Number(selectedSemester)
+      );
 
-      const startQuizWithQuestions = (pkg, questionsToUse, variantLabel, isFromChoice = false) => {
-        const sessionPkg = {
+      const currentQuestion =
+        activePackage && Array.isArray(activePackage.questions)
+          ? activePackage.questions[currentIdx] || null
+          : null;
+
+      const answeredCount =
+        activePackage && Array.isArray(activePackage.questions)
+          ? activePackage.questions.filter((q) => Boolean(answers[q.id] && String(answers[q.id]).trim())).length
+          : 0;
+
+      const unsureCount =
+        activePackage && Array.isArray(activePackage.questions)
+          ? activePackage.questions.filter((q) => Boolean(unsureFlags[q.id])).length
+          : 0;
+
+      const startQuizWithQuestions = (pkg, questionsList, versionLabel = '', fromChoice = false) => {
+        const clonedQuestions = (questionsList || []).map((q) => ({ ...q }));
+        setActivePackage({
           ...pkg,
-          title: variantLabel ? `${pkg.title} • ${variantLabel}` : pkg.title,
-          questions: questionsToUse
-        };
-        setOpenedFromChoiceModal(isFromChoice);
-        setActivePackage(sessionPkg);
+          title: versionLabel ? `${pkg.title} — ${versionLabel}` : pkg.title,
+          questions: clonedQuestions
+        });
+        setCurrentIdx(0);
         setAnswers({});
         setUnsureFlags({});
-        setCurrentIdx(0);
         setGradingResults(null);
-        setShowSubmitConfirm(false);
-        setPackageChoiceModal(null);
         setQuizStartTime(Date.now());
         setTimeLeftSeconds(15 * 60);
         setIsTimerRunning(timerEnabled);
-        navigateToView('quiz');
-      };
-
-      const handleResumeSavedSession = () => {
-        const saved = savedQuizSessionRef.current;
-        if (!saved || Date.now() - saved.savedAt > 30 * 1000) {
-          savedQuizSessionRef.current = null;
-          setSavedSessionTick((t) => t + 1);
-          triggerToast('Waktu 30 detik melanjutkan soal sudah habis.', 'info');
-          return;
-        }
-        setAnswers(saved.answers || {});
-        setUnsureFlags(saved.unsureFlags || {});
-        setCurrentIdx(saved.currentIdx || 0);
-        setQuizStartTime(saved.quizStartTime || Date.now());
-        savedQuizSessionRef.current = null;
-        setSavedSessionTick((t) => t + 1);
+        setOpenedFromChoiceModal(fromChoice);
         setPackageChoiceModal(null);
-        setIsTimerRunning(timerEnabled);
         navigateToView('quiz');
       };
 
       const handleClickMulaiLatihan = (pkg) => {
-        const hasVariation = Array.isArray(pkg.variationQuestions) && pkg.variationQuestions.length > 0;
-        const isFirstCompleted = pkg.bestScore !== null && pkg.bestScore !== undefined;
+        setPackageChoiceModal(pkg);
+      };
 
-        if (hasVariation || (isAdminUnlocked && isFirstCompleted)) {
-          setPackageChoiceModal(pkg);
-          if (!isHandlingPopStateRef.current) {
-            try {
-              window.history.pushState({ modal: 'packageChoice' }, '');
-            } catch (e) {}
-          }
-          return;
-        }
-
-        startQuizWithQuestions(pkg, pkg.questions, '', false);
+      const handleResumeSavedSession = () => {
+        const saved = savedQuizSessionRef.current;
+        if (!saved) return;
+        const targetPkg = packages.find((p) => p.id === saved.pkgId) || packageChoiceModal;
+        if (!targetPkg) return;
+        setActivePackage(targetPkg);
+        setAnswers(saved.answers || {});
+        setUnsureFlags(saved.unsureFlags || {});
+        setCurrentIdx(saved.currentIdx || 0);
+        setQuizStartTime(saved.quizStartTime || Date.now());
+        setPackageChoiceModal(null);
+        navigateToView('quiz');
       };
 
       const handleGenerateVariationInsidePackage = async (pkg) => {
-        if (!isAdminUnlocked) {
-          triggerToast('Buka Mode Admin dulu untuk membuat variasi soal baru.', 'warning');
-          return;
-        }
         if (!geminiApiKey) {
-          setPackageChoiceModal(null);
-          setTempApiKeyInput(geminiApiKey);
-          openModalWithHistory(setShowSettingsModal);
-          triggerToast('Masukkan Gemini API Key dulu di Pengaturan Admin ya.', 'warning');
+          triggerToast('Masukkan Gemini API Key di Pengaturan Admin terlebih dahulu.', 'warning');
           return;
         }
-
         setIsGeneratingVariation(true);
-        const systemPrompt = `Kamu adalah Guru SD profesional di Indonesia untuk aplikasi "Juara Kelas".
-Buat SET SOAL BARU (variasi baru) yang menguji indikator & topik yang sama dengan paket soal sebelumnya untuk Kelas ${pkg.grade} SD (Semester ${pkg.semester}), namun gunakan kalimat soal, angka, nama tokoh, atau contoh cerita yang segar & berbeda agar anak tidak sekadar menghafal jawaban lama.
-- Pertahankan jumlah Pilihan Ganda ("pg") dan Esai ("essay") yang sama persis.
-- Pilihan Ganda wajib 4 opsi ("A", "B", "C", "D"). Esai kosongkan "options" ([]).
-- PENTING UNTUK SOAL ESAI: Buat soal esai yang MUDAH DIKETIK anak SD di keyboard HP/iPad (isian singkat, satu kata/angka hasil akhir, atau 1 kalimat pendek mendatar). DILARANG meminta siswa menggambar, membuat tabel, atau menulis cara bersusun/porogapit yang sulit diketik di layar sentuh.
-- Field "explanation" (maksimal 2-3 kalimat) dan "trapWarning" (maksimal 1-2 kalimat) wajib ramah anak dalam Bahasa Indonesia.`;
-
-        const simplifiedReference = pkg.questions.map((q, i) => ({
-          no: i + 1,
-          type: q.type,
-          unit: q.unit,
-          topicSample: q.question
-        }));
-
-        const payload = {
-          contents: [
-            {
-              parts: [
-                {
-                  text: `Mata Pelajaran: ${pkg.subject}\nKelas: ${pkg.grade} SD Semester ${pkg.semester}\nReferensi Indikator Soal Sebelumnya:\n${JSON.stringify(
-                    simplifiedReference,
-                    null,
-                    2
-                  )}`
-                }
-              ]
-            }
-          ],
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          generationConfig: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: 'OBJECT',
-              properties: {
-                questions: {
-                  type: 'ARRAY',
-                  items: {
-                    type: 'OBJECT',
-                    properties: {
-                      id: { type: 'STRING' },
-                      type: { type: 'STRING', enum: ['pg', 'essay'] },
-                      unit: { type: 'STRING' },
-                      visualEmoji: { type: 'STRING' },
-                      visualCaption: { type: 'STRING' },
-                      question: { type: 'STRING' },
-                      options: {
-                        type: 'ARRAY',
-                        items: {
-                          type: 'OBJECT',
-                          properties: {
-                            key: { type: 'STRING' },
-                            text: { type: 'STRING' }
-                          },
-                          required: ['key', 'text']
-                        }
-                      },
-                      correctAnswer: { type: 'STRING' },
-                      sampleAnswer: { type: 'STRING' },
-                      explanation: { type: 'STRING' },
-                      trapWarning: { type: 'STRING' }
-                    },
-                    required: [
-                      'id',
-                      'type',
-                      'unit',
-                      'visualEmoji',
-                      'visualCaption',
-                      'question',
-                      'options',
-                      'correctAnswer',
-                      'explanation',
-                      'trapWarning'
-                    ]
-                  }
-                }
-              },
-              required: ['questions']
-            }
-          }
-        };
-
         try {
-          const result = await fetchGeminiWithRetry(geminiApiKey, payload);
-          const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (!rawText) throw new Error('Respons Gemini kosong.');
-          const parsed = JSON.parse(rawText);
+          const sampleQuestionsJson = JSON.stringify(pkg.questions.slice(0, 10));
+          const promptText = `Buat variasi soal baru berdasarkan kisi-kisi/topik soal berikut untuk Kelas ${pkg.grade} SD Semester ${pkg.semester} Mata Pelajaran ${pkg.subject}.
+Ubah angka, nama tokoh, dan konteks cerita sehingga menjadi latihan baru, namun tetap menguji kompetensi yang sama.
+Untuk soal esai ("essay"), buatlah pertanyaan isian singkat atau langkah hitung mendatar yang mudah diketik anak di keyboard HP/iPad (jangan meminta menggambar tabel/porogapit bersusun).
+Kembalikan HANYA JSON array valid berisi objek soal dengan field: id, type ("pg" atau "essay"), unit, visualEmoji, visualCaption, question, options (array of {key, text} jika pg, kosong [] jika essay), correctAnswer, sampleAnswer, explanation, trapWarning.
+Soal referensi:\n${sampleQuestionsJson}`;
 
-          const normalizedNewQuestions = parsed.questions.map((q, idx) => ({
-            ...q,
-            id: `q_var_${Date.now()}_${idx + 1}`
-          }));
-
+          const data = await fetchGeminiWithRetry(
+            geminiApiKey,
+            {
+              contents: [{ parts: [{ text: promptText }] }],
+              generationConfig: { responseMimeType: 'application/json' }
+            },
+            1
+          );
+          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+          const parsed = JSON.parse(rawText.replace(/```json|```/g, '').trim());
+          if (!Array.isArray(parsed) || parsed.length === 0) {
+            throw new Error('Format soal variasi dari AI tidak valid.');
+          }
           const updatedPkg = {
             ...pkg,
-            variationQuestions: normalizedNewQuestions
+            variationQuestions: parsed.map((q, i) => ({
+              ...q,
+              id: `var_${Date.now()}_${i + 1}`
+            }))
           };
-
-          setPackages((prev) => prev.map((p) => (p.id === pkg.id ? updatedPkg : p)));
-          await savePackageToCloud(updatedPkg);
-
-          setIsGeneratingVariation(false);
-          startQuizWithQuestions(updatedPkg, normalizedNewQuestions, 'Soal Baru (Variasi)', true);
-          triggerToast('Soal Baru berhasil dibuat & tersimpan ke Cloud iPad!', 'success');
+          setPackages((prev) => prev.map((item) => (item.id === pkg.id ? updatedPkg : item)));
+          setPackageChoiceModal(updatedPkg);
+          savePackageToCloud(updatedPkg);
+          triggerToast('Variasi soal baru berhasil dibuat & disimpan!', 'success');
         } catch (err) {
+          triggerToast(`Gagal membuat variasi soal: ${err.message}`, 'warning');
+        } finally {
           setIsGeneratingVariation(false);
-          triggerToast(`Gagal membuat soal baru: ${err.message}`, 'warning');
         }
       };
 
-      const openUploadModalForCurrentFilter = () => {
-        if (!isAdminUnlocked) {
-          handleOpenAdminButton();
-          return;
-        }
-        setGenGrade(selectedGrade);
-        setGenSemester(selectedSemester);
-        setGenSubject('');
-        setGenTitle('');
-        setGenPgCount('7');
-        setGenEssayCount('3');
-        setInputMode('pdf');
-        setUploadedPdfName('');
-        setUploadedPdfPages(0);
-        setKisiKisiText('');
-        setGeneratorError('');
-        openModalWithHistory(setShowUploadModal);
+      const handleConfirmDeletePackage = async () => {
+        if (!packageToDelete) return;
+        const targetId = packageToDelete.id;
+        setPackages((prev) => prev.filter((p) => p.id !== targetId));
+        setPackageToDelete(null);
+        await deletePackageFromCloud(targetId);
+        triggerToast('Paket soal berhasil dihapus.', 'info');
       };
 
-      const handlePdfFileSelected = async (file) => {
+      const handlePdfFileUpload = async (e) => {
+        const file = e.target.files?.[0];
         if (!file) return;
-        if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-          setGeneratorError('Mohon unggah file berformat PDF (.pdf) ya.');
-          return;
-        }
-
-        setIsExtractingPdf(true);
         setGeneratorError('');
-
+        setIsExtractingPdf(true);
         try {
           const { text, numPages } = await extractTextFromPdfFile(file);
-          if (!text || text.length < 15) {
-            setGeneratorError(
-              'Teks dalam PDF tidak terbaca (kemungkinan hasil scan gambar). Silakan pilih tab "Tempel Teks Manual".'
-            );
-            setIsExtractingPdf(false);
-            return;
-          }
-
           setUploadedPdfName(file.name);
           setUploadedPdfPages(numPages);
           setKisiKisiText(text);
-
-          const cleanName = file.name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ');
-          if (!genTitle) setGenTitle(cleanName);
-          if (!genSubject) {
-            const lower = cleanName.toLowerCase();
-            if (lower.includes('english') || lower.includes('inggris')) setGenSubject('Bahasa Inggris');
-            else if (lower.includes('matematika') || lower.includes('mtk')) setGenSubject('Matematika');
-            else if (lower.includes('ipas') || lower.includes('ipa')) setGenSubject('IPAS');
-            else if (lower.includes('indonesia')) setGenSubject('Bahasa Indonesia');
-            else if (lower.includes('pai') || lower.includes('agama') || lower.includes('quran'))
-              setGenSubject('Pendidikan Agama Islam');
-            else if (lower.includes('pancasila') || lower.includes('ppkn'))
-              setGenSubject('Pendidikan Pancasila');
-          }
-
-          triggerToast(`Berhasil membaca ${numPages} halaman dari ${file.name}!`, 'success');
         } catch (err) {
-          setGeneratorError(`Gagal membaca file PDF: ${err.message}`);
+          setGeneratorError(`Gagal membaca PDF: ${err.message}`);
         } finally {
           setIsExtractingPdf(false);
         }
       };
 
-      const handleGenerateAndSavePackage = async (e) => {
-        if (e) e.preventDefault();
+      const handleGeneratePackageFromKisi = async (e) => {
+        e.preventDefault();
+        setGeneratorError('');
         if (!geminiApiKey) {
-          setGeneratorError(
-            'Kamu belum memasukkan Gemini API Key. Klik tombol "Admin" di pojok kanan atas untuk menempelkan API Key dari Google AI Studio.'
-          );
+          setGeneratorError('Gemini API Key belum diisi. Buka Pengaturan Admin untuk menempelkan API Key.');
           return;
         }
-        if (!kisiKisiText.trim()) {
-          setGeneratorError('Silakan unggah file PDF kisi-kisi atau tempel teks kisi-kisi terlebih dahulu.');
+        const sourceText = kisiKisiText.trim() || DEFAULT_KISI_KISI;
+        const pgNum = Math.min(30, Math.max(0, parseInt(genPgCount, 10) || 0));
+        const essayNum = Math.min(20, Math.max(0, parseInt(genEssayCount, 10) || 0));
+        if (pgNum + essayNum === 0) {
+          setGeneratorError('Jumlah soal Pilihan Ganda dan Esai tidak boleh keduanya 0.');
           return;
         }
-
-        const finalSubject = genSubject.trim() || 'Tematik / Umum';
-        const finalTitle =
-          genTitle.trim() || `Latihan ${finalSubject} - Kelas ${genGrade} Semester ${genSemester}`;
-        const safePgCount = Math.min(20, Math.max(1, parseInt(genPgCount, 10) || 7));
-        const safeEssayCount = Math.min(15, Math.max(0, parseInt(genEssayCount, 10) || 0));
 
         setIsGenerating(true);
-        setGeneratorError('');
-
-        const systemPrompt = `Kamu adalah Guru SD profesional di Indonesia untuk aplikasi "Juara Kelas".
-Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} soal Esai / Isian Singkat (type: "essay") sesuai indikator kisi-kisi untuk Kelas ${genGrade} SD (Semester ${genSemester}).
-- Untuk Pilihan Ganda ("pg"), isi 4 opsi ("A", "B", "C", "D") dan tentukan "correctAnswer".
-- Untuk Esai ("essay"), kosongkan array "options" ([]), isi "correctAnswer" dan "sampleAnswer".
-- PENTING UNTUK SOAL ESAI: Buat soal esai yang MUDAH DIKETIK anak SD di keyboard HP/iPad (isian singkat berupa angka hasil akhir, 1-3 kata, atau 1 kalimat pendek mendatar). DILARANG meminta siswa menggambar, membuat bagan/tabel, atau menuliskan cara bersusun/porogapit yang rumit diketik di keyboard.
-- Field "explanation" (pembahasan singkat & jelas maksimal 2-3 kalimat) dan "trapWarning" (tips singkat maksimal 1-2 kalimat) wajib ramah anak dalam Bahasa Indonesia.`;
-
-        const userQuery = `Mata Pelajaran: ${finalSubject}\nJenjang: Kelas ${genGrade} SD - Semester ${genSemester}\n\nISI KISI-KISI:\n${kisiKisiText.slice(0, 18000)}`;
-
-        const payload = {
-          contents: [{ parts: [{ text: userQuery }] }],
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          generationConfig: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: 'OBJECT',
-              properties: {
-                questions: {
-                  type: 'ARRAY',
-                  items: {
-                    type: 'OBJECT',
-                    properties: {
-                      id: { type: 'STRING' },
-                      type: { type: 'STRING', enum: ['pg', 'essay'] },
-                      unit: { type: 'STRING' },
-                      visualEmoji: { type: 'STRING' },
-                      visualCaption: { type: 'STRING' },
-                      question: { type: 'STRING' },
-                      options: {
-                        type: 'ARRAY',
-                        items: {
-                          type: 'OBJECT',
-                          properties: {
-                            key: { type: 'STRING' },
-                            text: { type: 'STRING' }
-                          },
-                          required: ['key', 'text']
-                        }
-                      },
-                      correctAnswer: { type: 'STRING' },
-                      sampleAnswer: { type: 'STRING' },
-                      explanation: { type: 'STRING' },
-                      trapWarning: { type: 'STRING' }
-                    },
-                    required: [
-                      'id',
-                      'type',
-                      'unit',
-                      'visualEmoji',
-                      'visualCaption',
-                      'question',
-                      'options',
-                      'correctAnswer',
-                      'explanation',
-                      'trapWarning'
-                    ]
-                  }
-                }
-              },
-              required: ['questions']
-            }
-          }
-        };
-
         try {
-          const result = await fetchGeminiWithRetry(geminiApiKey, payload);
-          const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (!rawText) throw new Error('Respons dari Gemini kosong.');
+          const systemPrompt = `Kamu adalah guru SD profesional pembuat soal ujian di Indonesia.
+Buatkan paket latihan soal untuk Kelas ${genGrade} SD Semester ${genSemester}, Mata Pelajaran: ${genSubject || 'Umum'}.
+Jumlah soal: ${pgNum} Pilihan Ganda (type: "pg", opsi A, B, C, D) dan ${essayNum} Esai (type: "essay").
+ATURAN PENTING SOAL ESAI: Semua soal esai WAJIB berbentuk isian singkat atau langkah hitung mendatar yang mudah diketik anak di keyboard HP/iPad (JANGAN menyuruh menggambar bentuk bersusun/porogapit, garis bilangan, atau tabel).
+Kembalikan HANYA JSON array valid berisi objek dengan properti:
+- id (string unik)
+- type ("pg" atau "essay")
+- unit (topik/bab singkat)
+- visualEmoji (1-3 emoji ilustrasi)
+- visualCaption (deskripsi singkat ilustrasi)
+- question (teks soal jelas)
+- options (array [{key:"A", text:"..."}, ...] untuk pg, atau [] untuk essay)
+- correctAnswer (huruf "A"/"B"/"C"/"D" untuk pg, atau kunci jawaban singkat untuk essay)
+- sampleAnswer (sama dengan correctAnswer)
+- explanation (pembahasan langkah demi langkah yang ringkas & ramah anak)
+- trapWarning (tips menghindari kesalahan umum)
 
-          const parsed = JSON.parse(rawText);
-          const normalizedQuestions = parsed.questions.map((q, idx) => ({
-            ...q,
-            id: `q_${Date.now()}_${idx + 1}`
-          }));
+Materi / Kisi-kisi acuan:
+${sourceText.slice(0, 12000)}`;
 
-          // ID unik dengan timestamp + random suffix agar generate berulang tidak pernah menimpa paket sebelumnya
-          const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-          const newPackageObj = {
-            id: `pkg_kls${genGrade}_sem${genSemester}_${uniqueSuffix}`,
+          const data = await fetchGeminiWithRetry(
+            geminiApiKey,
+            {
+              contents: [{ parts: [{ text: systemPrompt }] }],
+              generationConfig: { responseMimeType: 'application/json' }
+            },
+            1
+          );
+          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+          const parsedQuestions = JSON.parse(rawText.replace(/```json|```/g, '').trim());
+          if (!Array.isArray(parsedQuestions) || parsedQuestions.length === 0) {
+            throw new Error('AI tidak mengembalikan daftar soal yang valid.');
+          }
+
+          const uniqueId = `pkg_kls${genGrade}_sem${genSemester}_${Date.now()}_${Math.random()
+            .toString(36)
+            .slice(2, 6)}`;
+
+          const newPkg = {
+            id: uniqueId,
             isBuiltin: false,
             grade: Number(genGrade),
             semester: Number(genSemester),
-            subject: finalSubject,
-            title: finalTitle,
-            sourcePdfName: uploadedPdfName || 'Input Kisi-Kisi Manual',
+            subject: genSubject.trim() || 'Umum',
+            title: genTitle.trim() || `Latihan ${genSubject.trim() || 'Umum'} Kelas ${genGrade}`,
+            sourcePdfName: uploadedPdfName || 'Teks Kisi-Kisi',
             createdAt: Date.now(),
             bestScore: null,
-            questions: normalizedQuestions
+            questions: parsedQuestions.map((q, idx) => ({
+              ...q,
+              id: `${uniqueId}_q${idx + 1}`
+            }))
           };
 
-          setPackages((prev) => {
-            const nextList = [newPackageObj, ...prev];
-            try {
-              localStorage.setItem('jk_packages_v2', JSON.stringify(nextList));
-            } catch (err) {}
-            return nextList;
-          });
-          const syncRes = await savePackageToCloud(newPackageObj);
-
+          setPackages((prev) => [newPkg, ...prev]);
           setSelectedGrade(Number(genGrade));
           setSelectedSemester(Number(genSemester));
           setShowUploadModal(false);
-          navigateToView('library');
-
-          if (syncRes.ok) {
-            triggerToast(
-              `Hore! Paket soal tersimpan & otomatis tersinkron ke Cloud iPad!`,
-              'success'
-            );
-          } else {
-            triggerToast(
-              `Paket soal tersimpan di PC! (Cloud belum sinkron: ${syncRes.reason})`,
-              'warning'
-            );
-          }
+          savePackageToCloud(newPkg);
+          triggerToast('Paket soal baru berhasil dibuat & disimpan!', 'success');
         } catch (err) {
-          setGeneratorError(
-            `Gagal membuat soal: ${err.message}. Pastikan Gemini API Key kamu benar dan aktif ya.`
-          );
+          setGeneratorError(`Gagal membuat soal: ${err.message}`);
         } finally {
           setIsGenerating(false);
         }
       };
 
-      const handleConfirmDeletePackage = async () => {
-        if (!packageToDelete || !isAdminUnlocked) return;
-        const targetId = packageToDelete.id;
-        setPackageToDelete(null);
-
-        setPackages((prev) => prev.filter((p) => p.id !== targetId));
-        await deletePackageFromCloud(targetId);
-        triggerToast('Paket soal berhasil dihapus dari perangkat & Cloud.', 'info');
-      };
-
       const handleFinalizeAndGradeExam = async () => {
         setShowSubmitConfirm(false);
-        setIsTimerRunning(false);
         setIsGrading(true);
+        setIsTimerRunning(false);
+        savedQuizSessionRef.current = null;
+        setSavedSessionTick((t) => t + 1);
 
-        const diffSecs = Math.max(1, Math.round((Date.now() - quizStartTime) / 1000));
-        setElapsedDurationText(`${Math.floor(diffSecs / 60)} menit ${diffSecs % 60} detik`);
+        const elapsedSec = Math.max(1, Math.floor((Date.now() - quizStartTime) / 1000));
+        const mins = Math.floor(elapsedSec / 60);
+        const secs = elapsedSec % 60;
+        setElapsedDurationText(`${mins} menit ${secs} detik`);
 
-        const essayQuestions = activePackage.questions.filter((q) => q.type === 'essay');
-        let aiEssayEvaluations = {};
-
-        // 1. Evaluasi instan di perangkat dulu untuk jawaban kosong & jawaban yang jelas sama (angka/huruf/kunci)
-        const needsAiEssays = [];
-        essayQuestions.forEach((q) => {
-          const rawUser = (answers[q.id] || '').trim();
-          const rawExpected = (q.sampleAnswer || q.correctAnswer || '').trim();
-          const cleanUser = rawUser.toLowerCase().replace(/[.!?,]/g, '');
-          const cleanExpected = rawExpected.toLowerCase().replace(/[.!?,]/g, '');
-
-          if (!rawUser) {
-            aiEssayEvaluations[q.id] = {
-              id: q.id,
-              score: 0,
-              isCorrect: false,
-              feedback: 'Belum dijawab, yuk baca pembahasan langkah demi langkah di bawah!'
-            };
-            return;
-          }
-
-          if (isEquivalentEssayAnswer(rawUser, rawExpected) || (cleanUser.length > 0 && cleanUser === cleanExpected)) {
-            aiEssayEvaluations[q.id] = {
-              id: q.id,
-              score: 100,
-              isCorrect: true,
-              feedback: 'Hebat sekali! Jawabanmu tepat dan sesuai dengan kunci jawaban!'
-            };
-            return;
-          }
-
-          needsAiEssays.push(q);
-        });
-
-        // 2. Hanya panggil Gemini AI untuk esai yang butuh penilaian semantik, dengan timeout cepat 4 detik
-        if (needsAiEssays.length > 0 && geminiApiKey) {
-          try {
-            const essayPayloadList = needsAiEssays.map((q) => ({
-              id: q.id,
-              question: q.question,
-              expectedAnswer: q.sampleAnswer || q.correctAnswer,
-              studentAnswer: (answers[q.id] || '').trim()
-            }));
-
-            const payload = {
-              contents: [
-                {
-                  parts: [
-                    {
-                      text: `Evaluasi jawaban esai siswa Kelas ${activePackage.grade} SD:\n${JSON.stringify(
-                        essayPayloadList
-                      )}`
-                    }
-                  ]
-                }
-              ],
-              systemInstruction: {
-                parts: [
-                  {
-                    text: 'Nilai jawaban esai siswa SD secara adil: jika hanya beda penulisan angka dan huruf/kata bilangan (misal "6" dan "enam"), beri skor 100. Beri skor 50-85 jika sebagian benar, 0 jika salah. Tulis feedback singkat 1 kalimat ramah anak dalam Bahasa Indonesia.'
-                  }
-                ]
-              },
-              generationConfig: {
-                responseMimeType: 'application/json',
-                thinkingConfig: { thinkingBudget: 0 },
-                responseSchema: {
-                  type: 'ARRAY',
-                  items: {
-                    type: 'OBJECT',
-                    properties: {
-                      id: { type: 'STRING' },
-                      score: { type: 'NUMBER' },
-                      isCorrect: { type: 'BOOLEAN' },
-                      feedback: { type: 'STRING' }
-                    },
-                    required: ['id', 'score', 'isCorrect', 'feedback']
-                  }
-                }
-              }
-            };
-
-            const controller = new AbortController();
-            const fastTimeout = setTimeout(() => controller.abort(), 4000);
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`;
-            const response = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload),
-              signal: controller.signal
-            });
-            clearTimeout(fastTimeout);
-
-            if (response.ok) {
-              const result = await response.json();
-              const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text;
-              if (rawText) {
-                JSON.parse(rawText).forEach((item) => {
-                  aiEssayEvaluations[item.id] = item;
-                });
-              }
-            }
-          } catch (e) {}
-        }
-
-        // 3. Fallback instan jika AI tidak dipakai atau melewati batas waktu 4 detik
-        essayQuestions.forEach((q) => {
-          if (!aiEssayEvaluations[q.id]) {
-            const rawUser = (answers[q.id] || '').trim();
-            const rawExpected = (q.sampleAnswer || q.correctAnswer || '').trim();
-            const cleanUser = rawUser.toLowerCase().replace(/[.!?,]/g, '');
-            const cleanExpected = rawExpected.toLowerCase().replace(/[.!?,]/g, '');
-            const isNumberMatch = isEquivalentEssayAnswer(rawUser, rawExpected);
-            const isExact = isNumberMatch || (cleanUser.length > 0 && cleanUser === cleanExpected);
-            const isPartial =
-              !isExact &&
-              cleanUser.length > 0 &&
-              (cleanExpected.includes(cleanUser) || cleanUser.includes(cleanExpected));
-
-            aiEssayEvaluations[q.id] = {
-              id: q.id,
-              score: isExact ? 100 : isPartial ? 70 : 0,
-              isCorrect: isExact || isPartial,
-              feedback: isExact
-                ? 'Hebat sekali! Jawabanmu tepat dan sesuai dengan kunci jawaban!'
-                : isPartial
-                ? 'Hampir sempurna! Cek susunan lengkapnya di pembahasan ya.'
-                : 'Belum tepat, yuk baca pembahasan langkah demi langkah di bawah!'
-            };
-          } else {
-            const rawUser = (answers[q.id] || '').trim();
-            const rawExpected = (q.sampleAnswer || q.correctAnswer || '').trim();
-            if (isEquivalentEssayAnswer(rawUser, rawExpected)) {
-              aiEssayEvaluations[q.id] = {
-                ...aiEssayEvaluations[q.id],
-                score: 100,
-                isCorrect: true,
-                feedback: 'Hebat sekali! Jawabanmu tepat (angka & huruf bernilai sama)!'
-              };
-            }
-          }
-        });
-
-        let accumulatedScore = 0;
+        const totalQuestions = activePackage.questions.length;
+        const gradedItems = [];
+        let totalPoints = 0;
         let correctCount = 0;
 
-        const evaluatedItems = activePackage.questions.map((q, index) => {
-          const userAns = (answers[q.id] || '').trim();
+        for (let idx = 0; idx < totalQuestions; idx++) {
+          const q = activePackage.questions[idx];
+          const userAnsRaw = (answers[q.id] || '').trim();
+
           if (q.type === 'pg') {
-            const isCorrect = userAns.toUpperCase() === q.correctAnswer.toUpperCase();
-            const itemScore = isCorrect ? 100 : 0;
-            accumulatedScore += itemScore;
+            const isCorrect = userAnsRaw.toUpperCase() === String(q.correctAnswer).trim().toUpperCase();
+            const score = isCorrect ? 100 : 0;
             if (isCorrect) correctCount += 1;
+            totalPoints += score;
 
-            const selectedOptObj = q.options.find((o) => o.key === userAns);
-            const correctOptObj = q.options.find((o) => o.key === q.correctAnswer);
+            const userOptObj = (q.options || []).find((o) => o.key === userAnsRaw);
+            const corrOptObj = (q.options || []).find((o) => o.key === q.correctAnswer);
 
-            return {
-              ...q,
-              number: index + 1,
-              userAnswerDisplay: selectedOptObj
-                ? `${selectedOptObj.key}. ${selectedOptObj.text}`
-                : '(Belum dijawab)',
-              correctAnswerDisplay: correctOptObj
-                ? `${correctOptObj.key}. ${correctOptObj.text}`
-                : q.correctAnswer,
+            gradedItems.push({
+              id: q.id,
+              number: idx + 1,
+              question: q.question,
               isCorrect,
-              score: itemScore,
-              aiFeedback: null
-            };
+              score,
+              userAnswerDisplay: userAnsRaw
+                ? `${userAnsRaw}. ${userOptObj ? userOptObj.text : ''}`
+                : '(Belum dijawab)',
+              correctAnswerDisplay: `${q.correctAnswer}. ${corrOptObj ? corrOptObj.text : ''}`,
+              explanation: q.explanation || '',
+              trapWarning: q.trapWarning || '',
+              aiFeedback: ''
+            });
           } else {
-            const aiEval = aiEssayEvaluations[q.id];
-            accumulatedScore += aiEval.score;
-            if (aiEval.score >= 70) correctCount += 1;
-
-            return {
-              ...q,
-              number: index + 1,
-              userAnswerDisplay: userAns || '(Belum dijawab)',
-              correctAnswerDisplay: q.sampleAnswer || q.correctAnswer,
-              isCorrect: aiEval.score >= 70,
-              score: aiEval.score,
-              aiFeedback: aiEval.feedback
-            };
+            const expected = String(q.correctAnswer || q.sampleAnswer || '').trim();
+            if (!userAnsRaw) {
+              gradedItems.push({
+                id: q.id,
+                number: idx + 1,
+                question: q.question,
+                isCorrect: false,
+                score: 0,
+                userAnswerDisplay: '(Belum dijawab)',
+                correctAnswerDisplay: expected,
+                explanation: q.explanation || '',
+                trapWarning: q.trapWarning || '',
+                aiFeedback: 'Belum diisi, yuk pelajari kunci & pembahasannya!'
+              });
+            } else if (isEquivalentEssayAnswer(userAnsRaw, expected)) {
+              correctCount += 1;
+              totalPoints += 100;
+              gradedItems.push({
+                id: q.id,
+                number: idx + 1,
+                question: q.question,
+                isCorrect: true,
+                score: 100,
+                userAnswerDisplay: userAnsRaw,
+                correctAnswerDisplay: expected,
+                explanation: q.explanation || '',
+                trapWarning: q.trapWarning || '',
+                aiFeedback: 'Hebat! Jawabanmu tepat sekali!'
+              });
+            } else if (geminiApiKey) {
+              try {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 4000);
+                const res = await fetch(
+                  `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`,
+                  {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: controller.signal,
+                    body: JSON.stringify({
+                      contents: [
+                        {
+                          parts: [
+                            {
+                              text: `Nilai jawaban esai anak SD (skala 0-100). Angka dan kata bilangan bernilai sama (misal "6" dan "enam" = 100).
+Soal: ${q.question}
+Kunci: ${expected}
+Jawaban Anak: ${userAnsRaw}
+Balas HANYA JSON: {"score": number, "feedback": "kalimat singkat ramah anak"}`
+                            }
+                          ]
+                        }
+                      ],
+                      generationConfig: {
+                        responseMimeType: 'application/json',
+                        thinkingConfig: { thinkingBudget: 0 }
+                      }
+                    })
+                  }
+                );
+                clearTimeout(timeoutId);
+                const jsonRes = await res.json();
+                const parsed = JSON.parse(
+                  (jsonRes?.candidates?.[0]?.content?.parts?.[0]?.text || '{}')
+                    .replace(/```json|```/g, '')
+                    .trim()
+                );
+                const aiScore = Math.min(100, Math.max(0, Number(parsed.score) || 0));
+                const isRight = aiScore >= 70;
+                if (isRight) correctCount += 1;
+                totalPoints += aiScore;
+                gradedItems.push({
+                  id: q.id,
+                  number: idx + 1,
+                  question: q.question,
+                  isCorrect: isRight,
+                  score: aiScore,
+                  userAnswerDisplay: userAnsRaw,
+                  correctAnswerDisplay: expected,
+                  explanation: q.explanation || '',
+                  trapWarning: q.trapWarning || '',
+                  aiFeedback: parsed.feedback || ''
+                });
+              } catch (err) {
+                const fallbackMatch = isEquivalentEssayAnswer(userAnsRaw, expected);
+                const fbScore = fallbackMatch ? 100 : 0;
+                if (fallbackMatch) correctCount += 1;
+                totalPoints += fbScore;
+                gradedItems.push({
+                  id: q.id,
+                  number: idx + 1,
+                  question: q.question,
+                  isCorrect: fallbackMatch,
+                  score: fbScore,
+                  userAnswerDisplay: userAnsRaw,
+                  correctAnswerDisplay: expected,
+                  explanation: q.explanation || '',
+                  trapWarning: q.trapWarning || '',
+                  aiFeedback: fallbackMatch
+                    ? 'Jawaban tepat!'
+                    : 'Belum tepat, yuk baca pembahasan langkah demi langkah di bawah!'
+                });
+              }
+            } else {
+              gradedItems.push({
+                id: q.id,
+                number: idx + 1,
+                question: q.question,
+                isCorrect: false,
+                score: 0,
+                userAnswerDisplay: userAnsRaw,
+                correctAnswerDisplay: expected,
+                explanation: q.explanation || '',
+                trapWarning: q.trapWarning || '',
+                aiFeedback: 'Belum tepat, yuk baca pembahasan langkah demi langkah di bawah!'
+              });
+            }
           }
-        });
-
-        const finalScore = Math.round(accumulatedScore / activePackage.questions.length);
-        const earnedStars = Math.max(10, Math.round(finalScore / 2));
-        setXpStars((prev) => prev + earnedStars);
-
-        const basePkg = packages.find((p) => p.id === activePackage.id) || activePackage;
-        const prevBest = basePkg.bestScore ?? -1;
-        if (finalScore > prevBest) {
-          const updatedPkg = { ...basePkg, bestScore: finalScore };
-          setPackages((prev) => prev.map((p) => (p.id === basePkg.id ? updatedPkg : p)));
-          savePackageToCloud(updatedPkg);
         }
 
+        const finalScore = totalQuestions > 0 ? Math.round(totalPoints / totalQuestions) : 0;
+        const earnedStars = Math.max(10, Math.round(finalScore / 5));
+
+        setXpStars((prev) => prev + earnedStars);
         setGradingResults({
           finalScore,
           correctCount,
-          totalQuestions: activePackage.questions.length,
+          totalQuestions,
           earnedStars,
-          items: evaluatedItems
+          items: gradedItems
         });
+
+        setPackages((prev) =>
+          prev.map((p) => {
+            if (p.id !== activePackage.id) return p;
+            const newBest =
+              p.bestScore === null || p.bestScore === undefined
+                ? finalScore
+                : Math.max(p.bestScore, finalScore);
+            const updated = { ...p, bestScore: newBest };
+            savePackageToCloud(updated);
+            return updated;
+          })
+        );
 
         setIsGrading(false);
         navigateToView('results');
       };
 
-      const filteredPackages = packages.filter(
-        (pkg) => Number(pkg.grade) === selectedGrade && Number(pkg.semester) === selectedSemester
-      );
-
-      const currentQuestion = activePackage.questions[currentIdx] || activePackage.questions[0];
-      const answeredCount = activePackage.questions.filter(
-        (q) => answers[q.id] && answers[q.id].trim().length > 0
-      ).length;
-      const unsureCount = activePackage.questions.filter((q) => unsureFlags[q.id]).length;
-
       return (
         <div className="min-h-screen flex flex-col justify-between">
-          <div className="pb-12">
-            {/* HEADER */}
-            <header className="sticky top-0 z-30 bg-[#1a1c42]/95 border-b border-white/10 shadow-lg">
-              <div className="max-w-6xl mx-auto px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            {/* TOAST NOTIFIKASI */}
+            {toastMessage && (
+              <div className="fixed bottom-5 right-5 z-[60] max-w-sm px-4 py-3 rounded-2xl bg-slate-900/95 text-white border border-white/15 shadow-2xl text-xs sm:text-sm font-bold">
+                {toastMessage.msg}
+              </div>
+            )}
+
+            {/* HEADER ATAS */}
+            <header className="sticky top-0 z-30 bg-[#141634]/85 backdrop-blur-md border-b border-white/10">
+              <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
                 <button
-                  onClick={() => {
-                    setIsTimerRunning(false);
-                    navigateToView('library');
-                  }}
-                  className="flex items-center gap-3 text-left group"
+                  type="button"
+                  onClick={() => navigateToView('library')}
+                  className="flex items-center gap-3 text-left"
                 >
-                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white text-xl shadow-md">
+                  <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-xl shadow-lg">
                     🎓
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
-                      <h1 className="text-lg sm:text-xl font-extrabold tracking-tight text-white">
+                      <span className="font-extrabold text-base sm:text-lg text-white">
                         Juara <span className="text-amber-300">Kelas</span>
-                      </h1>
-                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-amber-400/20 text-amber-300 border border-amber-300/30">
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-amber-400/20 text-amber-300 border border-amber-300/30">
                         ⭐ {xpStars} XP
                       </span>
                     </div>
-                    <p className="text-xs font-semibold text-indigo-200">
-                      {activeView === 'library'
-                        ? 'Bank Soal & Kisi-Kisi Pintar Kelas 1 – 6 SD'
-                        : `Kelas ${activePackage.grade} • Semester ${activePackage.semester} • ${activePackage.subject}`}
+                    <p className="text-[11px] text-indigo-200">
+                      Bank Soal & Kisi-Kisi Pintar Kelas 1 – 6 SD
                     </p>
                   </div>
                 </button>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  {activeView === 'quiz' ? (
+                <div className="flex items-center gap-2">
+                  {isAdminUnlocked && (
                     <>
                       <button
+                        type="button"
+                        onClick={handleManualSyncAllToCloud}
+                        className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-extrabold text-emerald-300"
+                        title={cloudSyncErrorDetail || 'Sinkronkan ke Cloud'}
+                      >
+                        {cloudSyncStatus === 'synced' ? '☁️ Cloud Aktif' : '☁️ Sync Cloud'}
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => {
-                          setIsTimerRunning(false);
-                          navigateToView('library');
+                          setGenGrade(selectedGrade);
+                          setGenSemester(selectedSemester);
+                          setGeneratorError('');
+                          openModalWithHistory(setShowUploadModal);
                         }}
-                        className="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold bg-white/10 hover:bg-white/20 text-white border border-white/15"
+                        className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-indigo-500 to-purple-600 hover:brightness-105 text-white text-xs font-extrabold shadow-md"
                       >
-                        ← Daftar Paket
+                        + Upload PDF Kisi-Kisi
                       </button>
-                      <button
-                        onClick={handleToggleTimerMode}
-                        className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold border ${
-                          timerEnabled
-                            ? 'bg-rose-500/20 border-rose-400/40 text-rose-200'
-                            : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
-                        }`}
-                      >
-                        {timerEnabled ? `⏱️ ${formatTime(timeLeftSeconds)}` : '🌱 Mode Santai'}
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      {isAdminUnlocked && (
-                        <button
-                          type="button"
-                          onClick={handleManualSyncAllToCloud}
-                          className={`px-3 py-2 rounded-xl text-xs font-extrabold border flex items-center gap-1.5 ${
-                            cloudSyncStatus === 'synced'
-                              ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
-                              : 'bg-amber-500/20 border-amber-400/40 text-amber-200'
-                          }`}
-                          title="Klik untuk sinkronkan paksa ke Cloud Firestore"
-                        >
-                          <span>{cloudSyncStatus === 'synced' ? '☁️ Cloud Sinkron' : '⚠️ Sync Cloud'}</span>
-                        </button>
-                      )}
-
-                      <button
-                        onClick={handleOpenAdminButton}
-                        className={`px-3.5 py-2 rounded-xl text-xs font-extrabold border transition-all flex items-center gap-1.5 ${
-                          isAdminUnlocked
-                            ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200 hover:bg-emerald-500/30'
-                            : 'bg-white/10 border-white/20 text-indigo-100 hover:bg-white/20'
-                        }`}
-                      >
-                        <span>{isAdminUnlocked ? '🔓 Admin' : '🔒 Admin'}</span>
-                      </button>
-
-                      {isAdminUnlocked && (
-                        <button
-                          onClick={openUploadModalForCurrentFilter}
-                          className="px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 shadow-md hover:brightness-105"
-                        >
-                          + Upload PDF Kisi-Kisi
-                        </button>
-                      )}
                     </>
                   )}
+                  <button
+                    type="button"
+                    onClick={handleOpenAdminButton}
+                    className={`px-3.5 py-2 rounded-xl border text-xs font-extrabold transition-all ${
+                      isAdminUnlocked
+                        ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                        : 'bg-white/10 hover:bg-white/15 border-white/15 text-indigo-100'
+                    }`}
+                  >
+                    {isAdminUnlocked ? '🔓 Admin' : '🔒 Admin'}
+                  </button>
                 </div>
               </div>
             </header>
 
-            {/* CLOUD FIRESTORE ERROR NOTICE (HANYA MUNCUL JIKA ADMIN AKTIF) */}
-            {isAdminUnlocked && cloudSyncErrorDetail && (
-              <div className="max-w-6xl mx-auto px-4 pt-4">
-                <div className="p-3.5 rounded-2xl bg-rose-950/80 border border-rose-400/40 text-rose-100 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <strong className="text-amber-300">⚠️ Info Cloud Firestore:</strong>{' '}
-                    <span>{cloudSyncErrorDetail}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleManualSyncAllToCloud}
-                    className="px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 font-extrabold shrink-0"
-                  >
-                    Coba Sync Ulang
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* TOAST */}
-            {toastMessage && (
-              <div className="fixed bottom-16 right-5 z-50">
-                <div
-                  className={`px-4 py-3 rounded-2xl shadow-xl font-bold text-sm text-white border border-white/20 ${
-                    toastMessage.type === 'success'
-                      ? 'bg-emerald-600'
-                      : toastMessage.type === 'warning'
-                      ? 'bg-amber-600'
-                      : 'bg-indigo-600'
-                  }`}
-                >
-                  {toastMessage.msg}
-                </div>
-              </div>
-            )}
-
-            {/* ================================================================
-                VIEW 1: BERANDA BANK SOAL PER KELAS & SEMESTER
-               ================================================================ */}
-            {activeView === 'library' && (
-              <main className="max-w-6xl mx-auto px-4 pt-6 space-y-6">
-                {/* Banner Utama */}
-                <div className="bg-white/10 backdrop-blur-md rounded-3xl border border-white/15 shadow-xl p-6 sm:p-7 flex flex-col md:flex-row items-start md:items-center justify-between gap-5">
-                  <div className="space-y-1.5">
-                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-400/20 text-amber-200 border border-amber-300/30 text-xs font-extrabold">
-                      ✨ Belajar Ceria Berbasis Kisi-Kisi Sekolah
-                    </span>
-                    <h2 className="text-xl sm:text-2xl font-extrabold text-white">
-                      Pilih Kelas & Semester untuk Mulai Latihan!
-                    </h2>
-                    <p className="text-sm text-indigo-100/90 max-w-2xl">
-                      {isAdminUnlocked
-                        ? 'Mode Admin aktif! Unggah file PDF Kisi-Kisi untuk Kelas 1 – 6 SD, otomatis tersinkron ke semua perangkat (PC & iPad).'
-                        : 'Pilih jenjang kelas dan semester di bawah ini untuk langsung mengerjakan latihan soal.'}
-                    </p>
-                  </div>
-
-                  {isAdminUnlocked && (
-                    <button
-                      onClick={openUploadModalForCurrentFilter}
-                      className="w-full md:w-auto shrink-0 px-5 py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-extrabold text-sm shadow-lg hover:brightness-105"
-                    >
-                      📄 + Upload PDF Kisi-Kisi Baru
-                    </button>
-                  )}
-                </div>
-
-                {/* Filter Kelas 1-6 & Semester 1-2 */}
-                <div className="bg-white/10 backdrop-blur-md rounded-3xl border border-white/15 shadow-xl p-5 space-y-5">
-                  <div>
-                    <span className="text-xs font-extrabold uppercase tracking-wider text-indigo-200 block mb-2.5">
-                      1. Pilih Jenjang Kelas SD:
-                    </span>
-                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
-                      {[1, 2, 3, 4, 5, 6].map((gradeNum) => {
-                        const isActive = selectedGrade === gradeNum;
-                        const countInGrade = packages.filter(
-                          (p) => Number(p.grade) === gradeNum
-                        ).length;
-                        return (
-                          <button
-                            key={gradeNum}
-                            type="button"
-                            onClick={() => setSelectedGrade(gradeNum)}
-                            className={`py-3 px-3 rounded-2xl border font-extrabold text-sm transition-all flex flex-col items-center ${
-                              isActive
-                                ? 'bg-gradient-to-br from-amber-400 to-orange-500 border-amber-300 text-slate-950 shadow-lg scale-[1.02]'
-                                : 'bg-white/5 border-white/15 text-white hover:bg-white/15'
-                            }`}
-                          >
-                            <span>Kelas {gradeNum}</span>
-                            <span
-                              className={`text-[11px] font-bold ${
-                                isActive ? 'text-slate-900/80' : 'text-indigo-200/70'
-                              }`}
-                            >
-                              {countInGrade} Paket
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="pt-3 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div>
-                      <span className="text-xs font-extrabold uppercase tracking-wider text-indigo-200 block mb-2">
-                        2. Pilih Semester:
-                      </span>
-                      <div className="inline-flex p-1.5 rounded-2xl bg-slate-950/40 border border-white/10">
-                        {[
-                          { val: 1, label: '📅 Semester 1 (Ganjil)' },
-                          { val: 2, label: '📅 Semester 2 (Genap)' }
-                        ].map((sem) => (
-                          <button
-                            key={sem.val}
-                            type="button"
-                            onClick={() => setSelectedSemester(sem.val)}
-                            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition-all ${
-                              selectedSemester === sem.val
-                                ? 'bg-indigo-600 text-white shadow-md'
-                                : 'text-indigo-200 hover:text-white'
-                            }`}
-                          >
-                            {sem.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="text-xs sm:text-sm font-bold text-amber-200 bg-amber-400/15 border border-amber-300/30 px-4 py-2.5 rounded-2xl">
-                      Menampilkan:{' '}
-                      <span className="text-white font-extrabold">
-                        Kelas {selectedGrade} SD • Semester {selectedSemester}
-                      </span>{' '}
-                      ({filteredPackages.length} Paket)
-                    </div>
-                  </div>
-                </div>
-
-                {/* Daftar Kartu Paket Soal */}
-                {filteredPackages.length > 0 ? (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                    {filteredPackages.map((pkg) => {
-                      const pgCount = pkg.questions.filter((q) => q.type === 'pg').length;
-                      const essayCount = pkg.questions.filter((q) => q.type === 'essay').length;
-                      const hasVariation =
-                        Array.isArray(pkg.variationQuestions) && pkg.variationQuestions.length > 0;
-
-                      return (
-                        <div
-                          key={pkg.id}
-                          className="bg-white text-slate-800 rounded-3xl border-2 border-white/80 shadow-xl p-5 sm:p-6 flex flex-col justify-between gap-4"
-                        >
-                          <div>
-                            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="px-3 py-1 rounded-xl bg-indigo-100 text-indigo-800 font-extrabold text-xs">
-                                  {pkg.subject}
-                                </span>
-                                <span className="px-2.5 py-1 rounded-xl bg-sky-50 text-sky-700 border border-sky-200 font-bold text-xs">
-                                  Kls {pkg.grade} • Sem {pkg.semester}
-                                </span>
-                                {hasVariation && (
-                                  <span className="px-2.5 py-1 rounded-xl bg-purple-100 text-purple-800 font-extrabold text-xs">
-                                    ✨ 2 Set Soal
-                                  </span>
-                                )}
-                              </div>
-
-                              {pkg.bestScore !== null && pkg.bestScore !== undefined ? (
-                                <span className="px-3 py-1 rounded-full bg-amber-100 text-amber-800 font-extrabold text-xs border border-amber-200">
-                                  🏆 Skor Terbaik: {pkg.bestScore}
-                                </span>
-                              ) : (
-                                <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-500 font-bold text-xs">
-                                  Belum Dikerjakan
-                                </span>
-                              )}
-                            </div>
-
-                            <h3 className="text-lg font-extrabold text-slate-900 mb-2 leading-snug">
-                              {pkg.title}
-                            </h3>
-
-                            {pkg.sourcePdfName && (
-                              <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200 mb-3 max-w-full">
-                                <span>📄</span>
-                                <span className="truncate">Sumber: {pkg.sourcePdfName}</span>
-                              </div>
-                            )}
-
-                            <div className="flex items-center gap-2.5 text-xs font-bold text-slate-600">
-                              <span className="px-2.5 py-1 rounded-lg bg-sky-50 text-sky-800">
-                                {pgCount} Pilihan Ganda
-                              </span>
-                              <span className="px-2.5 py-1 rounded-lg bg-purple-50 text-purple-800">
-                                {essayCount} Esai
-                              </span>
-                              <span className="text-slate-400">Total {pkg.questions.length} Soal</span>
-                            </div>
-                          </div>
-
-                          <div className="pt-4 border-t border-slate-100 flex items-center gap-2.5">
-                            <button
-                              type="button"
-                              onClick={() => handleClickMulaiLatihan(pkg)}
-                              className="flex-1 py-3 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white font-extrabold text-sm shadow-md flex items-center justify-center gap-2"
-                            >
-                              <span>▶️ Mulai Latihan</span>
-                            </button>
-
-                            {isAdminUnlocked && !pkg.isBuiltin && (
-                              <button
-                                type="button"
-                                onClick={() => setPackageToDelete(pkg)}
-                                className="p-3 rounded-2xl border-2 border-rose-100 text-rose-600 hover:bg-rose-50"
-                                title="Hapus Paket Soal (Admin)"
-                              >
-                                🗑️
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="bg-white/10 backdrop-blur-md rounded-3xl border border-dashed border-white/25 p-10 text-center space-y-4">
-                    <div className="text-4xl">📂</div>
-                    <h3 className="text-lg font-extrabold text-white">
-                      Belum Ada Paket Soal untuk Kelas {selectedGrade} • Semester {selectedSemester}
-                    </h3>
-                    <p className="text-sm text-indigo-200 max-w-md mx-auto">
-                      {isAdminUnlocked
-                        ? `Klik tombol di bawah untuk mengunggah PDF kisi-kisi Kelas ${selectedGrade} Semester ${selectedSemester}.`
-                        : 'Paket soal untuk kelas & semester ini belum ditambahkan oleh Admin.'}
-                    </p>
-                    {isAdminUnlocked && (
-                      <button
-                        type="button"
-                        onClick={openUploadModalForCurrentFilter}
-                        className="px-6 py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-extrabold text-sm shadow-md"
-                      >
-                        📄 Upload PDF Kisi-Kisi Sekarang
-                      </button>
-                    )}
-                  </div>
-                )}
-              </main>
-            )}
-
-            {/* ================================================================
-                VIEW 2: MODE LATIHAN SOAL (QUIZ)
-               ================================================================ */}
-            {activeView === 'quiz' && currentQuestion && (
-              <main className="max-w-6xl mx-auto px-3 sm:px-4 pt-3 sm:pt-6">
-                <div className="bg-white/10 rounded-xl sm:rounded-2xl px-3.5 py-2.5 sm:p-4 mb-3 sm:mb-6 border border-white/15 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    <span className="px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-lg sm:rounded-xl bg-amber-400 text-slate-950 font-extrabold text-xs sm:text-sm">
-                      Soal {currentIdx + 1} / {activePackage.questions.length}
-                    </span>
-                    <span className="text-xs sm:text-sm font-semibold text-indigo-100">
-                      Terjawab: <strong className="text-amber-300">{answeredCount}</strong> /{' '}
-                      {activePackage.questions.length}
-                    </span>
-                  </div>
-                  <div className="w-24 sm:w-64 h-2.5 sm:h-3 bg-white/15 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-gradient-to-r from-amber-400 to-emerald-400 transition-all duration-300 rounded-full"
-                      style={{
-                        width: `${Math.round((answeredCount / activePackage.questions.length) * 100)}%`
-                      }}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6 items-start">
-                  <div className="lg:col-span-8 bg-white text-slate-800 rounded-2xl sm:rounded-3xl shadow-2xl p-3.5 sm:p-8">
-                    <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 mb-2.5 sm:mb-5">
-                      <span className="px-2.5 py-1 sm:px-3.5 sm:py-1.5 rounded-lg sm:rounded-xl bg-indigo-600 text-white font-extrabold text-xs sm:text-sm">
-                        No. {currentIdx + 1}
-                      </span>
-                      <span className="px-2.5 py-1 sm:px-3.5 sm:py-1.5 rounded-lg sm:rounded-xl bg-sky-50 text-sky-700 border border-sky-200 font-bold text-[11px] sm:text-sm">
-                        {currentQuestion.type === 'pg' ? 'Pilihan Ganda' : 'Esai / Isian'}
-                      </span>
-                      <span className="px-2.5 py-1 sm:px-3.5 sm:py-1.5 rounded-lg sm:rounded-xl bg-amber-50 text-amber-800 border border-amber-200 font-bold text-[11px] sm:text-sm truncate max-w-[180px] sm:max-w-none">
-                        📚 {currentQuestion.unit}
-                      </span>
-                    </div>
-
-                    {(currentQuestion.visualEmoji || currentQuestion.visualCaption) && (
-                      <div className="mb-3 sm:mb-6 rounded-xl sm:rounded-2xl bg-sky-50 border border-dashed border-sky-200 px-3 py-2 sm:p-5 flex flex-row items-center gap-2.5 sm:gap-4">
-                        {currentQuestion.visualEmoji && (
-                          <div className="text-2xl sm:text-5xl bg-white px-2.5 py-1.5 sm:px-5 sm:py-3.5 rounded-xl sm:rounded-2xl shadow-sm shrink-0">
-                            {currentQuestion.visualEmoji}
-                          </div>
-                        )}
-                        {currentQuestion.visualCaption && (
-                          <div className="text-left min-w-0">
-                            <span className="text-[10px] sm:text-[11px] font-extrabold uppercase text-sky-600 block">
-                              Ilustrasi Gambar
-                            </span>
-                            <p className="text-xs sm:text-base font-medium text-slate-700 leading-snug">
-                              {currentQuestion.visualCaption}
-                            </p>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    <p className="text-base sm:text-xl font-bold text-slate-800 leading-snug sm:leading-relaxed whitespace-pre-line mb-3.5 sm:mb-7">
-                      {currentQuestion.question}
-                    </p>
-
-                    {currentQuestion.type === 'pg' ? (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-3.5 mb-4 sm:mb-8">
-                        {currentQuestion.options.map((opt) => {
-                          const isSelected = answers[currentQuestion.id] === opt.key;
-                          return (
-                            <button
-                              key={opt.key}
-                              type="button"
-                              onClick={() =>
-                                setAnswers((prev) => ({ ...prev, [currentQuestion.id]: opt.key }))
-                              }
-                              className={`px-3 py-2.5 sm:p-4 rounded-xl sm:rounded-2xl border-2 text-left transition-all flex items-center gap-2.5 sm:gap-3.5 ${
-                                isSelected
-                                  ? 'bg-indigo-50 border-indigo-600 shadow-sm'
-                                  : 'bg-white border-slate-200 hover:border-sky-400'
-                              }`}
-                            >
-                              <span
-                                className={`w-8 h-8 sm:w-10 sm:h-10 rounded-lg sm:rounded-xl font-extrabold text-sm sm:text-base flex items-center justify-center shrink-0 ${
-                                  isSelected
-                                    ? 'bg-indigo-600 text-white'
-                                    : 'bg-slate-100 text-slate-700'
-                                }`}
-                              >
-                                {opt.key}
-                              </span>
-                              <span className="text-sm sm:text-lg font-bold text-slate-800 leading-tight">
-                                {opt.text}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <div className="mb-4 sm:mb-8">
-                        <label className="block text-xs sm:text-sm font-bold text-slate-600 mb-1.5 sm:mb-2">
-                          ✏️ Ketik jawabanmu di kotak bawah ini:
-                        </label>
-                        <textarea
-                          rows={2}
-                          value={answers[currentQuestion.id] || ''}
-                          onChange={(e) =>
-                            setAnswers((prev) => ({ ...prev, [currentQuestion.id]: e.target.value }))
-                          }
-                          placeholder="Tulis jawabanmu di sini..."
-                          className="w-full p-3 sm:p-4 rounded-xl sm:rounded-2xl border-2 border-purple-200 focus:border-purple-500 outline-none text-sm sm:text-lg font-bold text-slate-800 bg-purple-50/20"
-                        />
-                      </div>
-                    )}
-
-                    <div className="pt-3 sm:pt-5 border-t border-slate-100 flex items-center justify-between gap-2 sm:gap-3">
-                      <button
-                        type="button"
-                        disabled={currentIdx === 0}
-                        onClick={() => setCurrentIdx((p) => Math.max(0, p - 1))}
-                        className="px-3 py-2 sm:px-4 sm:py-2.5 rounded-xl font-bold text-xs sm:text-sm border-2 border-slate-200 text-slate-700 disabled:opacity-40 whitespace-nowrap"
-                      >
-                        <span className="sm:hidden">← Kembali</span>
-                        <span className="hidden sm:inline">← Sebelumnya</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setUnsureFlags((prev) => ({
-                            ...prev,
-                            [currentQuestion.id]: !prev[currentQuestion.id]
-                          }))
-                        }
-                        className={`px-3 py-2 sm:px-4 sm:py-2.5 rounded-xl font-bold text-xs sm:text-sm border-2 whitespace-nowrap ${
-                          unsureFlags[currentQuestion.id]
-                            ? 'bg-amber-400 border-amber-500 text-slate-900'
-                            : 'bg-amber-50 border-amber-300 text-amber-800'
-                        }`}
-                      >
-                        ❓ Ragu-ragu
-                      </button>
-
-                      {currentIdx < activePackage.questions.length - 1 ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCurrentIdx((p) => Math.min(activePackage.questions.length - 1, p + 1))
-                          }
-                          className="px-3.5 py-2 sm:px-5 sm:py-2.5 rounded-xl font-bold text-xs sm:text-sm bg-indigo-600 text-white shadow-sm whitespace-nowrap"
-                        >
-                          Selanjutnya →
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => openModalWithHistory(setShowSubmitConfirm)}
-                          className="px-3.5 py-2 sm:px-5 sm:py-2.5 rounded-xl font-extrabold text-xs sm:text-sm bg-emerald-600 text-white shadow-md whitespace-nowrap"
-                        >
-                          ✅ Kumpulkan
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Navigasi Nomor */}
-                  <aside className="lg:col-span-4 bg-white text-slate-800 rounded-2xl sm:rounded-3xl shadow-2xl p-4 sm:p-6 sticky top-24">
-                    <div className="flex items-center justify-between mb-3 sm:mb-4">
-                      <h2 className="font-extrabold text-sm sm:text-base text-slate-800">
-                        Navigasi Nomor Soal
-                      </h2>
-                      <span className="text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600">
-                        {activePackage.questions.length} Soal
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-5 gap-2 sm:gap-2.5 mb-4 sm:mb-5">
-                      {activePackage.questions.map((q, idx) => {
-                        const isCurrent = idx === currentIdx;
-                        const isAnswered = Boolean(answers[q.id] && answers[q.id].trim().length > 0);
-                        const isUnsure = Boolean(unsureFlags[q.id]);
-
-                        let btnStyle = 'bg-slate-50 border-slate-200 text-slate-600';
-                        if (isUnsure) btnStyle = 'bg-amber-400 border-amber-500 text-slate-900';
-                        else if (isAnswered) btnStyle = 'bg-indigo-600 border-indigo-600 text-white';
-
-                        return (
-                          <button
-                            key={q.id}
-                            type="button"
-                            onClick={() => setCurrentIdx(idx)}
-                            className={`h-9 sm:h-11 rounded-lg sm:rounded-xl font-extrabold text-xs sm:text-sm border-2 transition-all ${btnStyle} ${
-                              isCurrent ? 'ring-4 ring-amber-300 scale-105' : ''
-                            }`}
-                          >
-                            {idx + 1}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => openModalWithHistory(setShowSubmitConfirm)}
-                      className="w-full py-3 sm:py-3.5 px-4 rounded-xl sm:rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-600 text-white font-extrabold text-sm sm:text-base shadow-md"
-                    >
-                      ✅ Kumpulkan & Cek Nilai
-                    </button>
-                  </aside>
-                </div>
-              </main>
-            )}
-
-            {/* ================================================================
-                VIEW 3: HASIL & PEMBAHASAN
-               ================================================================ */}
-            {activeView === 'results' && gradingResults && (
-              <main className="max-w-4xl mx-auto px-4 pt-6 space-y-6">
-                <div className="bg-white text-slate-800 rounded-3xl border-2 border-amber-300 shadow-2xl p-6 sm:p-8 text-center">
-                  <div className="text-4xl mb-2">🏆</div>
-                  <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900">
-                    {gradingResults.finalScore >= 75
-                      ? 'Hebat Sekali! Kamu Bintang Juara Kelas Hari Ini! ✨'
-                      : 'Tetap Semangat! Yuk Pelajari Pembahasannya Bersama! 📚'}
-                  </h2>
-                  <p className="text-xs sm:text-sm font-bold text-slate-500 mt-1">
-                    {activePackage.title} • Waktu: {elapsedDurationText}
-                  </p>
-
-                  <div className="my-5 inline-flex flex-wrap items-center justify-center gap-6 bg-indigo-50 border border-indigo-100 px-8 py-4 rounded-3xl">
-                    <div>
-                      <span className="text-xs font-extrabold uppercase text-slate-500 block">
-                        Nilai Akhir
-                      </span>
-                      <span className="text-4xl sm:text-5xl font-black text-indigo-600">
-                        {gradingResults.finalScore}
-                      </span>
-                      <span className="text-sm font-bold text-slate-400"> / 100</span>
-                    </div>
-                    <div>
-                      <span className="text-xs font-extrabold uppercase text-slate-500 block">
-                        Jawaban Benar
-                      </span>
-                      <span className="text-2xl sm:text-3xl font-black text-emerald-600">
-                        {gradingResults.correctCount} / {gradingResults.totalQuestions}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-xs font-extrabold uppercase text-slate-500 block">
-                        Bonus XP
-                      </span>
-                      <span className="text-2xl sm:text-3xl font-black text-amber-500">
-                        +{gradingResults.earnedStars} ⭐
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => startQuizWithQuestions(activePackage, activePackage.questions, '', openedFromChoiceModal)}
-                      className="px-6 py-3 rounded-2xl bg-indigo-600 text-white font-extrabold text-sm shadow-md"
-                    >
-                      🔄 Ulangi Paket Ini
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigateToView('library')}
-                      className="px-6 py-3 rounded-2xl bg-slate-100 text-slate-800 font-extrabold text-sm"
-                    >
-                      📂 Kembali ke Daftar Kelas
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-4">
-                  {gradingResults.items.map((item) => (
-                    <div
-                      key={item.id}
-                      className={`bg-white text-slate-800 rounded-3xl border-2 p-5 sm:p-6 shadow-lg ${
-                        item.isCorrect ? 'border-emerald-300' : 'border-rose-300'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2 mb-3">
-                        <span className="px-3 py-1 rounded-xl bg-slate-800 text-white font-extrabold text-xs">
-                          Soal No. {item.number}
-                        </span>
-                        <span
-                          className={`px-3 py-1 rounded-full font-extrabold text-xs ${
-                            item.isCorrect
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-rose-100 text-rose-800'
-                          }`}
-                        >
-                          {item.isCorrect ? `✅ Benar (+${item.score})` : `❌ Perlu Diperbaiki (${item.score})`}
-                        </span>
-                      </div>
-
-                      <p className="text-base sm:text-lg font-bold text-slate-800 mb-3 whitespace-pre-line">
-                        {item.question}
-                      </p>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
-                        <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-                          <span className="text-xs font-extrabold text-slate-500 block">
-                            Jawaban Kamu:
-                          </span>
-                          <p className="font-bold text-sm">{item.userAnswerDisplay}</p>
-                        </div>
-                        <div className="p-3 rounded-2xl bg-sky-50 border border-sky-200">
-                          <span className="text-xs font-extrabold text-sky-700 block">
-                            Kunci Jawaban:
-                          </span>
-                          <p className="font-bold text-sm text-sky-950">
-                            {item.correctAnswerDisplay}
-                          </p>
-                        </div>
-                      </div>
-
-                      {item.aiFeedback && (
-                        <div className="mb-3 p-3 rounded-2xl bg-purple-50 border border-purple-200 text-xs sm:text-sm font-semibold text-purple-900">
-                          ✨ <strong>Catatan Guru AI:</strong> {item.aiFeedback}
-                        </div>
-                      )}
-
-                      <div className="mb-2.5 p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs sm:text-sm text-emerald-950 whitespace-pre-line">
-                        <strong>💡 Pembahasan:</strong>
-                        {'\n'}
-                        {item.explanation}
-                      </div>
-
-                      <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs sm:text-sm text-amber-950">
-                        <strong>⚠️ Awas Jebakan:</strong> {item.trapWarning}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </main>
-            )}
-
-            {/* ================================================================
-                MODAL PILIHAN VERSI LATIHAN (SOAL LAMA vs SOAL BARU)
-               ================================================================ */}
-            {packageChoiceModal && (
-              <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-4">
-                <div className="bg-white text-slate-800 rounded-3xl max-w-lg w-full p-6 sm:p-7 border-2 border-indigo-200 shadow-2xl space-y-5">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <span className="px-3 py-1 rounded-full bg-indigo-100 text-indigo-800 text-xs font-extrabold">
-                        Pilih Versi Latihan Soal
-                      </span>
-                      <h3 className="text-lg sm:text-xl font-extrabold text-slate-900 mt-2 leading-snug">
-                        {packageChoiceModal.title}
-                      </h3>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={isGeneratingVariation}
-                      onClick={() => setPackageChoiceModal(null)}
-                      className="text-slate-400 hover:text-slate-700 font-extrabold text-xl"
-                    >
-                      ✕
-                    </button>
-                  </div>
-
-                  {savedQuizSessionRef.current &&
-                    savedQuizSessionRef.current.pkgId === packageChoiceModal.id &&
-                    Date.now() - savedQuizSessionRef.current.savedAt <= 30 * 1000 && (
-                      <button
-                        type="button"
-                        onClick={handleResumeSavedSession}
-                        className="w-full p-3.5 rounded-2xl bg-amber-400 hover:bg-amber-500 text-slate-950 font-extrabold text-sm shadow-md flex items-center justify-between gap-3 border-2 border-amber-500"
-                      >
-                        <div className="text-left">
-                          <span className="block">↩️ Lanjutkan Soal Tadi (No. {(savedQuizSessionRef.current.currentIdx || 0) + 1})</span>
-                          <span className="text-[11px] font-bold text-slate-800">
-                            Jawaban sementara disimpan selama 30 detik
-                          </span>
-                        </div>
-                        <span className="text-lg">▶</span>
-                      </button>
-                    )}
-
-                  <div className="space-y-3">
-                    <button
-                      type="button"
-                      disabled={isGeneratingVariation}
-                      onClick={() =>
-                        startQuizWithQuestions(
-                          packageChoiceModal,
-                          packageChoiceModal.questions,
-                          'Soal Lama (Set Utama)',
-                          true
-                        )
-                      }
-                      className="w-full p-4 rounded-2xl border-2 border-sky-200 bg-sky-50/70 hover:bg-sky-100/80 text-left transition-all flex items-center justify-between gap-3"
-                    >
-                      <div>
-                        <span className="font-extrabold text-base text-slate-900 block">
-                          📘 Soal Lama (Set Utama)
-                        </span>
-                        <span className="text-xs font-semibold text-slate-600">
-                          Ulangi set soal pertama ({packageChoiceModal.questions.length} soal)
-                        </span>
-                      </div>
-                      <span className="px-3 py-1.5 rounded-xl bg-sky-600 text-white text-xs font-extrabold shrink-0">
-                        Mulai →
-                      </span>
-                    </button>
-
-                    {Array.isArray(packageChoiceModal.variationQuestions) &&
-                    packageChoiceModal.variationQuestions.length > 0 ? (
-                      <div className="space-y-2">
-                        <button
-                          type="button"
-                          disabled={isGeneratingVariation}
-                          onClick={() =>
-                            startQuizWithQuestions(
-                              packageChoiceModal,
-                              packageChoiceModal.variationQuestions,
-                              'Soal Baru (Variasi)',
-                              true
-                            )
-                          }
-                          className="w-full p-4 rounded-2xl border-2 border-purple-200 bg-purple-50/70 hover:bg-purple-100/80 text-left transition-all flex items-center justify-between gap-3"
-                        >
-                          <div>
-                            <span className="font-extrabold text-base text-slate-900 block">
-                              ✨ Soal Baru (Variasi AI)
-                            </span>
-                            <span className="text-xs font-semibold text-slate-600">
-                              Soal dengan cerita & angka baru ({packageChoiceModal.variationQuestions.length} soal)
-                            </span>
-                          </div>
-                          <span className="px-3 py-1.5 rounded-xl bg-purple-600 text-white text-xs font-extrabold shrink-0">
-                            Mulai →
-                          </span>
-                        </button>
-
-                        {isAdminUnlocked && (
-                          <button
-                            type="button"
-                            disabled={isGeneratingVariation}
-                            onClick={() => handleGenerateVariationInsidePackage(packageChoiceModal)}
-                            className="w-full py-2 text-xs font-extrabold text-indigo-600 hover:underline text-center"
-                          >
-                            {isGeneratingVariation
-                              ? '⏳ Sedang meracik variasi soal baru...'
-                              : '🔄 Perbarui / Buat Ulang Set Soal Baru (Admin)'}
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      isAdminUnlocked && (
-                        <button
-                          type="button"
-                          disabled={isGeneratingVariation}
-                          onClick={() => handleGenerateVariationInsidePackage(packageChoiceModal)}
-                          className="w-full p-4 rounded-2xl border-2 border-purple-300 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white text-left transition-all flex items-center justify-between gap-3 shadow-md"
-                        >
-                          <div>
-                            <span className="font-extrabold text-base block">
-                              {isGeneratingVariation
-                                ? '⏳ Meracik Soal Baru...'
-                                : '✨ Buat & Mulai Soal Baru (AI Remix)'}
-                            </span>
-                            <span className="text-xs font-semibold text-indigo-100">
-                              Generate variasi soal segar dari kisi-kisi yang sama (Admin)
-                            </span>
-                          </div>
-                          <span className="px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 text-xs font-extrabold shrink-0">
-                            {isGeneratingVariation ? 'Proses...' : 'Buat ✨'}
-                          </span>
-                        </button>
-                      )
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* ================================================================
-                MODAL LOGIN ADMIN
-               ================================================================ */}
+            {/* MODAL LOGIN ADMIN (FIREBASE AUTH) */}
             {showAdminLoginModal && (
               <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-4">
-                <div className="bg-white text-slate-800 rounded-3xl max-w-md w-full p-6 sm:p-7 border-2 border-indigo-100 shadow-2xl space-y-5">
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <h2 className="text-xl font-extrabold text-slate-900">
-                        {showResetPwdMode ? '🔑 Reset Password Admin' : '🔒 Masuk Mode Admin'}
-                      </h2>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        {showResetPwdMode
-                          ? 'Gunakan kode pemulihan master untuk membuat password baru.'
-                          : 'Masukkan password Admin untuk mengelola bank soal & pengaturan.'}
-                      </p>
-                    </div>
+                <div className="bg-white text-slate-800 rounded-3xl max-w-md w-full p-6 sm:p-7 border-2 border-indigo-100 shadow-2xl space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-lg font-extrabold text-slate-900">🔐 Login Mode Admin</h3>
                     <button
                       type="button"
                       onClick={() => setShowAdminLoginModal(false)}
@@ -2423,124 +1549,73 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
                       ✕
                     </button>
                   </div>
+                  <p className="text-xs text-slate-600">
+                    Masuk menggunakan akun Admin terverifikasi Firebase untuk menambah paket soal,
+                    mengatur API Key, dan menyinkronkan ke Cloud.
+                  </p>
 
                   {loginErrorMsg && (
-                    <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold">
+                    <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
                       ⚠️ {loginErrorMsg}
                     </div>
                   )}
 
-                  {!showResetPwdMode ? (
-                    <form onSubmit={handleSubmitAdminLogin} className="space-y-4">
-                      <div>
-                        <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1.5">
-                          Password Admin
-                        </label>
-                        <input
-                          type="password"
-                          autoFocus
-                          value={loginPasswordInput}
-                          onChange={(e) => setLoginPasswordInput(e.target.value)}
-                          placeholder="Masukkan password..."
-                          className="w-full px-4 py-3 rounded-xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
-                          required
-                        />
-                      </div>
+                  <button
+                    type="button"
+                    disabled={isAuthenticatingAdmin}
+                    onClick={handleGoogleAdminLogin}
+                    className="w-full py-3 px-4 rounded-2xl border-2 border-slate-200 hover:border-indigo-500 bg-white hover:bg-indigo-50/40 font-extrabold text-sm text-slate-800 flex items-center justify-center gap-2 transition-all"
+                  >
+                    <span>🔑</span>
+                    <span>
+                      {isAuthenticatingAdmin ? 'Memproses...' : 'Masuk dengan Akun Google'}
+                    </span>
+                  </button>
 
-                      <div className="flex items-center justify-between">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowResetPwdMode(true);
-                            setLoginErrorMsg('');
-                          }}
-                          className="text-xs font-bold text-indigo-600 hover:underline"
-                        >
-                          Lupa password? Reset di sini
-                        </button>
-                      </div>
+                  <div className="text-center text-[11px] font-bold text-slate-400">
+                    — atau masuk dengan Email & Password Firebase —
+                  </div>
 
-                      <div className="flex justify-end gap-2.5 pt-2">
-                        <button
-                          type="button"
-                          onClick={() => setShowAdminLoginModal(false)}
-                          className="px-4 py-2.5 rounded-xl border border-slate-200 font-bold text-sm text-slate-600"
-                        >
-                          Batal
-                        </button>
-                        <button
-                          type="submit"
-                          className="px-5 py-2.5 rounded-xl bg-indigo-600 text-white font-extrabold text-sm shadow-md"
-                        >
-                          Buka Mode Admin
-                        </button>
-                      </div>
-                    </form>
-                  ) : (
-                    <form onSubmit={handleResetPasswordWithRecovery} className="space-y-4">
-                      <div>
-                        <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1.5">
-                          Kode Pemulihan Master
-                        </label>
-                        <input
-                          type="text"
-                          value={recoveryCodeInput}
-                          onChange={(e) => setRecoveryCodeInput(e.target.value)}
-                          placeholder="Masukkan kode pemulihan..."
-                          className="w-full px-4 py-3 rounded-xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
-                          required
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1.5">
-                          Password Admin Baru
-                        </label>
-                        <input
-                          type="password"
-                          value={resetNewPwdInput}
-                          onChange={(e) => setResetNewPwdInput(e.target.value)}
-                          placeholder="Minimal 4 karakter"
-                          className="w-full px-4 py-3 rounded-xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
-                          required
-                        />
-                      </div>
-                      <div className="flex justify-between items-center pt-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowResetPwdMode(false);
-                            setLoginErrorMsg('');
-                          }}
-                          className="text-xs font-bold text-slate-500 hover:underline"
-                        >
-                          ← Kembali ke Login
-                        </button>
-                        <button
-                          type="submit"
-                          className="px-5 py-2.5 rounded-xl bg-emerald-600 text-white font-extrabold text-sm shadow-md"
-                        >
-                          Simpan Password Baru
-                        </button>
-                      </div>
-                    </form>
-                  )}
+                  <form onSubmit={handleSubmitAdminLogin} className="space-y-3">
+                    <input
+                      type="email"
+                      required
+                      value={adminEmailInput}
+                      onChange={(e) => setAdminEmailInput(e.target.value)}
+                      placeholder="Email Admin Firebase"
+                      className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
+                    />
+                    <input
+                      type="password"
+                      required
+                      value={loginPasswordInput}
+                      onChange={(e) => setLoginPasswordInput(e.target.value)}
+                      placeholder="Password Admin"
+                      className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isAuthenticatingAdmin}
+                      className="w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm shadow-md"
+                    >
+                      {isAuthenticatingAdmin ? 'Memverifikasi...' : 'Masuk sebagai Admin'}
+                    </button>
+                  </form>
                 </div>
               </div>
             )}
 
-            {/* ================================================================
-                MODAL PENGATURAN ADMIN (API KEY & GANTI PASSWORD)
-               ================================================================ */}
+            {/* MODAL PENGATURAN ADMIN */}
             {showSettingsModal && isAdminUnlocked && (
               <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
-                <div className="bg-white text-slate-800 rounded-3xl max-w-lg w-full p-6 sm:p-7 border-2 border-indigo-100 shadow-2xl space-y-5 my-auto">
-                  <div className="flex items-start justify-between">
+                <div className="bg-white text-slate-800 rounded-3xl max-w-lg w-full p-6 sm:p-7 border-2 border-indigo-100 shadow-2xl space-y-4 my-auto">
+                  <div className="flex items-center justify-between">
                     <div>
-                      <h2 className="text-xl font-extrabold text-slate-900">
-                        🔓 Pengaturan Mode Admin
+                      <h2 className="text-lg font-extrabold text-slate-900">
+                        ⚙️ Pengaturan Mode Admin
                       </h2>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        Atur Gemini API Key untuk generator soal AI & ubah password Admin.
+                      <p className="text-xs text-slate-500">
+                        Login sebagai: <strong>{adminUser?.email || 'Admin'}</strong>
                       </p>
                     </div>
                     <button
@@ -2552,144 +1627,113 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
                     </button>
                   </div>
 
-                  {pwdChangeMessage && (
-                    <div
-                      className={`p-3 rounded-2xl text-xs font-bold border ${
-                        pwdChangeMessage.type === 'error'
-                          ? 'bg-rose-50 border-rose-200 text-rose-700'
-                          : 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                      }`}
-                    >
-                      {pwdChangeMessage.text}
-                    </div>
-                  )}
-
-                  <form onSubmit={handleSaveSettings} autoComplete="off" className="space-y-4">
-                    <div>
-                      <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1.5">
-                        Gemini API Key (Google AI Studio)
+                  <form onSubmit={handleSaveSettings} className="space-y-4">
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-extrabold uppercase text-slate-600">
+                        Gemini API Key (AI Studio)
                       </label>
-                      <div className="relative flex items-center">
+                      <div className="flex items-center gap-2">
                         <input
                           type="text"
-                          name="jk_gemini_apikey_field"
                           autoComplete="off"
-                          autoCorrect="off"
-                          autoCapitalize="off"
                           spellCheck="false"
                           value={tempApiKeyInput}
                           onChange={(e) => setTempApiKeyInput(e.target.value)}
                           placeholder="AIzaSy..."
                           style={showApiKeyPlain ? {} : { WebkitTextSecurity: 'disc' }}
-                          className="w-full pl-4 pr-12 py-3 rounded-xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
+                          className="flex-1 px-3.5 py-2.5 rounded-xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
                         />
                         <button
                           type="button"
-                          onClick={() => setShowApiKeyPlain((prev) => !prev)}
-                          className="absolute right-3 px-2 py-1 text-xs font-extrabold text-slate-500 hover:text-indigo-600"
-                          title={showApiKeyPlain ? 'Sembunyikan API Key' : 'Tampilkan API Key'}
+                          onClick={() => setShowApiKeyPlain((v) => !v)}
+                          className="px-3 py-2.5 rounded-xl border-2 border-slate-200 text-xs font-extrabold text-slate-600"
                         >
                           {showApiKeyPlain ? '🙈' : '👁️'}
                         </button>
                       </div>
+                      <label className="flex items-center gap-2 text-xs text-slate-600 pt-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={tempRememberKey}
+                          onChange={(e) => setTempRememberKey(e.target.checked)}
+                          className="rounded"
+                        />
+                        <span>Ingat API Key di perangkat PC pribadi ini (localStorage)</span>
+                      </label>
                     </div>
 
-                    <div className="pt-3 border-t border-slate-100 space-y-3">
-                      <span className="text-xs font-extrabold uppercase text-indigo-700 block">
-                        Ganti Password Admin (Opsional)
-                      </span>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <input
-                          type="password"
-                          name="jk_new_admin_pwd"
-                          autoComplete="new-password"
-                          value={newAdminPwdInput}
-                          onChange={(e) => setNewAdminPwdInput(e.target.value)}
-                          placeholder="Password baru..."
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
-                        />
-                        <input
-                          type="password"
-                          name="jk_confirm_admin_pwd"
-                          autoComplete="new-password"
-                          value={confirmAdminPwdInput}
-                          onChange={(e) => setConfirmAdminPwdInput(e.target.value)}
-                          placeholder="Ulangi password baru..."
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
-                        />
+                    <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-extrabold text-slate-700">
+                          🛡️ Firestore Security Rules (Rekomendasi)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleCopyFirestoreRules}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-extrabold"
+                        >
+                          {copiedRulesNotice ? '✅ Tersalin!' : '📋 Salin Rules'}
+                        </button>
                       </div>
+                      <pre className="text-[11px] bg-slate-900 text-emerald-300 p-2.5 rounded-xl overflow-x-auto">
+                        {FIRESTORE_RECOMMENDED_RULES}
+                      </pre>
                     </div>
 
-                    <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 pt-2">
                       <button
                         type="button"
                         onClick={handleLockAdmin}
-                        className="px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-extrabold text-xs hover:bg-rose-100"
+                        className="px-4 py-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-extrabold text-xs sm:text-sm border border-rose-200"
                       >
-                        🔒 Kunci Mode Admin
+                        🔒 Logout Admin
                       </button>
-
-                      <div className="flex gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setShowSettingsModal(false)}
-                          className="px-4 py-2.5 rounded-xl border border-slate-200 font-bold text-sm text-slate-600"
-                        >
-                          Batal
-                        </button>
-                        <button
-                          type="submit"
-                          className="px-5 py-2.5 rounded-xl bg-indigo-600 text-white font-extrabold text-sm shadow-md"
-                        >
-                          Simpan Pengaturan
-                        </button>
-                      </div>
+                      <button
+                        type="submit"
+                        className="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs sm:text-sm shadow-md"
+                      >
+                        💾 Simpan Pengaturan
+                      </button>
                     </div>
                   </form>
                 </div>
               </div>
             )}
 
-            {/* ================================================================
-                MODAL UPLOAD PDF KISI-KISI & GENERATOR SOAL (KHUSUS ADMIN)
-               ================================================================ */}
+            {/* MODAL UPLOAD PDF KISI-KISI & GENERATE SOAL AI */}
             {showUploadModal && isAdminUnlocked && (
-              <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
-                <div className="bg-white text-slate-800 rounded-3xl max-w-3xl w-full p-5 sm:p-8 border-2 border-indigo-100 shadow-2xl my-auto max-h-[92vh] overflow-y-auto">
-                  <div className="flex items-start justify-between gap-4 pb-4 mb-5 border-b border-slate-100">
-                    <div>
-                      <h2 className="text-lg sm:text-xl font-extrabold text-slate-900">
-                        📄 Upload PDF Kisi-Kisi & Buat Soal AI
-                      </h2>
-                      <p className="text-xs sm:text-sm text-slate-500">
-                        Otomatis tersimpan ke perangkat ini & Cloud Firestore iPad.
-                      </p>
-                    </div>
+              <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
+                <div className="bg-white text-slate-800 rounded-3xl max-w-xl w-full p-6 sm:p-7 border-2 border-indigo-100 shadow-2xl space-y-4 my-auto">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-lg font-extrabold text-slate-900">
+                      📄 Upload PDF Kisi-Kisi & Buat Soal AI
+                    </h3>
                     <button
                       type="button"
-                      onClick={() => !isGenerating && setShowUploadModal(false)}
-                      className="p-2 text-slate-400 hover:text-slate-700 font-extrabold text-lg"
+                      disabled={isGenerating}
+                      onClick={() => setShowUploadModal(false)}
+                      className="text-slate-400 hover:text-slate-700 font-extrabold text-lg"
                     >
                       ✕
                     </button>
                   </div>
 
                   {generatorError && (
-                    <div className="mb-4 p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs sm:text-sm font-semibold">
+                    <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
                       ⚠️ {generatorError}
                     </div>
                   )}
 
-                  <form onSubmit={handleGenerateAndSavePackage} className="space-y-4">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <form onSubmit={handleGeneratePackageFromKisi} className="space-y-3.5">
+                    <div className="grid grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
+                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
                           Simpan ke Kelas
                         </label>
                         <select
                           value={genGrade}
                           onChange={(e) => setGenGrade(Number(e.target.value))}
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-bold text-sm"
+                          className="w-full px-3 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
                         >
                           {[1, 2, 3, 4, 5, 6].map((g) => (
                             <option key={g} value={g}>
@@ -2699,13 +1743,13 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
                         </select>
                       </div>
                       <div>
-                        <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
+                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
                           Simpan ke Semester
                         </label>
                         <select
                           value={genSemester}
                           onChange={(e) => setGenSemester(Number(e.target.value))}
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-bold text-sm"
+                          className="w-full px-3 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
                         >
                           <option value={1}>Semester 1 (Ganjil)</option>
                           <option value={2}>Semester 2 (Genap)</option>
@@ -2713,94 +1757,78 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
+                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
                           Mata Pelajaran
                         </label>
                         <input
                           type="text"
+                          required
                           value={genSubject}
                           onChange={(e) => setGenSubject(e.target.value)}
-                          placeholder="Contoh: Matematika, IPAS, Bahasa Inggris"
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-bold text-sm"
-                          required
+                          placeholder="Contoh: Matematika / Bahasa Inggris"
+                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
+                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
                           Judul Paket Latihan
                         </label>
                         <input
                           type="text"
+                          required
                           value={genTitle}
                           onChange={(e) => setGenTitle(e.target.value)}
-                          placeholder="Contoh: Latihan ASAS Bab 1 - 4"
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-bold text-sm"
-                          required
+                          placeholder="Contoh: Latihan ASAS Bab 1-3"
+                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
                         />
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-3.5">
+                    <div className="grid grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
+                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
                           Jumlah Pilihan Ganda
                         </label>
                         <input
                           type="text"
                           inputMode="numeric"
-                          pattern="[0-9]*"
                           value={genPgCount}
-                          onChange={(e) => {
-                            const digitsOnly = e.target.value.replace(/\D/g, '');
-                            setGenPgCount(digitsOnly);
-                          }}
+                          onChange={(e) => setGenPgCount(e.target.value.replace(/\D/g, ''))}
                           onBlur={() => {
-                            const num = parseInt(genPgCount, 10);
-                            if (isNaN(num) || num < 1) setGenPgCount('1');
-                            else if (num > 20) setGenPgCount('20');
-                            else setGenPgCount(String(num));
+                            if (genPgCount === '') setGenPgCount('0');
                           }}
-                          placeholder="1 - 20"
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-extrabold text-sm"
+                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-extrabold uppercase text-slate-600 mb-1">
+                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
                           Jumlah Soal Esai
                         </label>
                         <input
                           type="text"
                           inputMode="numeric"
-                          pattern="[0-9]*"
                           value={genEssayCount}
-                          onChange={(e) => {
-                            const digitsOnly = e.target.value.replace(/\D/g, '');
-                            setGenEssayCount(digitsOnly);
-                          }}
+                          onChange={(e) => setGenEssayCount(e.target.value.replace(/\D/g, ''))}
                           onBlur={() => {
-                            const num = parseInt(genEssayCount, 10);
-                            if (isNaN(num) || num < 0) setGenEssayCount('0');
-                            else if (num > 15) setGenEssayCount('15');
-                            else setGenEssayCount(String(num));
+                            if (genEssayCount === '') setGenEssayCount('0');
                           }}
-                          placeholder="0 - 15"
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-extrabold text-sm"
+                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
                         />
                       </div>
                     </div>
 
-                    <div>
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="text-xs font-extrabold uppercase text-slate-600">
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-extrabold uppercase text-slate-500">
                           Sumber Kisi-Kisi:
                         </span>
-                        <div className="inline-flex p-1 rounded-xl bg-slate-100 text-xs font-bold">
+                        <div className="inline-flex p-1 rounded-xl bg-slate-100">
                           <button
                             type="button"
                             onClick={() => setInputMode('pdf')}
-                            className={`px-3 py-1 rounded-lg ${
+                            className={`px-3 py-1 rounded-lg text-xs font-extrabold ${
                               inputMode === 'pdf' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'
                             }`}
                           >
@@ -2808,9 +1836,9 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
                           </button>
                           <button
                             type="button"
-                            onClick={() => setInputMode('manual')}
-                            className={`px-3 py-1 rounded-lg ${
-                              inputMode === 'manual' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'
+                            onClick={() => setInputMode('text')}
+                            className={`px-3 py-1 rounded-lg text-xs font-extrabold ${
+                              inputMode === 'text' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'
                             }`}
                           >
                             Tempel Teks
@@ -2818,81 +1846,610 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
                         </div>
                       </div>
 
-                      {inputMode === 'pdf' ? (
-                        <div className="space-y-3">
-                          <div
-                            onClick={() => fileInputRef.current?.click()}
-                            className="border-2 border-dashed border-indigo-300 bg-indigo-50/40 rounded-2xl p-6 text-center cursor-pointer"
-                          >
-                            <input
-                              ref={fileInputRef}
-                              type="file"
-                              accept=".pdf,application/pdf"
-                              onChange={(e) => handlePdfFileSelected(e.target.files?.[0])}
-                              className="hidden"
-                            />
-                            {isExtractingPdf ? (
-                              <div className="font-extrabold text-sm text-indigo-700">
-                                ⏳ Membaca dokumen PDF...
-                              </div>
-                            ) : uploadedPdfName ? (
-                              <div>
-                                <p className="font-extrabold text-sm text-slate-900">
-                                  📄 {uploadedPdfName}
-                                </p>
-                                <span className="text-xs font-bold text-emerald-700">
-                                  ✓ {uploadedPdfPages} Halaman Berhasil Diekstrak
-                                </span>
-                              </div>
-                            ) : (
-                              <div>
-                                <p className="font-extrabold text-sm text-slate-800">
-                                  Klik untuk pilih file PDF Kisi-Kisi
-                                </p>
-                                <p className="text-xs text-slate-500">Format file .pdf</p>
-                              </div>
-                            )}
+                      {inputMode === 'pdf' && (
+                        <div
+                          onClick={() => fileInputRef.current?.click()}
+                          className="p-4 rounded-2xl border-2 border-dashed border-indigo-200 hover:border-indigo-500 bg-indigo-50/40 text-center cursor-pointer"
+                        >
+                          <input
+                            ref={fileInputRef}
+                            type="file"
+                            accept="application/pdf"
+                            onChange={handlePdfFileUpload}
+                            className="hidden"
+                          />
+                          <div className="text-sm font-extrabold text-indigo-900">
+                            {isExtractingPdf
+                              ? '⏳ Sedang mengekstrak teks PDF...'
+                              : uploadedPdfName
+                              ? `📄 ${uploadedPdfName} (✓ ${uploadedPdfPages} Halaman)`
+                              : 'Klik untuk memilih file PDF Kisi-Kisi'}
                           </div>
-                          {kisiKisiText && (
-                            <textarea
-                              rows={4}
-                              value={kisiKisiText}
-                              onChange={(e) => setKisiKisiText(e.target.value)}
-                              className="w-full p-3 rounded-xl border border-slate-200 text-xs bg-slate-50"
-                            />
-                          )}
                         </div>
-                      ) : (
-                        <textarea
-                          rows={5}
-                          value={kisiKisiText}
-                          onChange={(e) => setKisiKisiText(e.target.value)}
-                          placeholder="Tempelkan teks kisi-kisi di sini..."
-                          className="w-full p-3.5 rounded-2xl border-2 border-slate-200 text-xs sm:text-sm"
-                        />
                       )}
+
+                      <textarea
+                        rows={4}
+                        value={kisiKisiText}
+                        onChange={(e) => setKisiKisiText(e.target.value)}
+                        placeholder="Hasil ekstrak PDF atau tempel teks kisi-kisi di sini..."
+                        className="w-full p-3 rounded-2xl border-2 border-slate-200 text-xs font-semibold"
+                      />
                     </div>
 
-                    <div className="pt-3 border-t border-slate-100 flex justify-end gap-3">
-                      <button
-                        type="button"
-                        disabled={isGenerating}
-                        onClick={() => setShowUploadModal(false)}
-                        className="px-5 py-3 rounded-2xl border-2 border-slate-200 font-bold text-sm text-slate-600"
-                      >
-                        Batal
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={isGenerating || isExtractingPdf}
-                        className="px-6 py-3 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 text-white font-extrabold text-sm shadow-lg"
-                      >
-                        {isGenerating ? '⏳ Meracik Soal...' : '✨ Generate & Simpan Soal'}
-                      </button>
-                    </div>
+                    <button
+                      type="submit"
+                      disabled={isGenerating || isExtractingPdf}
+                      className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:brightness-105 text-white font-extrabold text-sm shadow-lg"
+                    >
+                      {isGenerating ? '⏳ Sedang Meracik Soal dengan AI...' : '✨ Generate & Simpan Soal'}
+                    </button>
                   </form>
                 </div>
               </div>
+            )}
+
+            {/* ================================================================
+                MODAL PILIHAN VERSI SOAL (SOAL LAMA VS SOAL BARU)
+               ================================================================ */}
+            {packageChoiceModal && (
+              <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-4">
+                <div className="bg-white text-slate-800 rounded-3xl max-w-md w-full p-6 sm:p-7 border-2 border-indigo-100 shadow-2xl space-y-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-indigo-100 text-indigo-700 mb-1">
+                        {packageChoiceModal.subject}
+                      </span>
+                      <h3 className="text-lg font-extrabold text-slate-900 leading-snug">
+                        {packageChoiceModal.title}
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isGeneratingVariation}
+                      onClick={() => setPackageChoiceModal(null)}
+                      className="text-slate-400 hover:text-slate-700 font-extrabold text-lg"
+                    >
+                      ✕
+                    </button>
+                  </div>
+
+                  {savedQuizSessionRef.current &&
+                    savedQuizSessionRef.current.pkgId === packageChoiceModal.id &&
+                    Date.now() - savedQuizSessionRef.current.savedAt <= 30 * 1000 && (
+                      <button
+                        type="button"
+                        onClick={handleResumeSavedSession}
+                        className="w-full p-3.5 rounded-2xl bg-amber-50 border-2 border-amber-300 text-left hover:bg-amber-100 transition-all"
+                      >
+                        <div className="font-extrabold text-sm text-amber-900">
+                          ⏩ Lanjutkan Soal Tadi
+                        </div>
+                        <div className="text-xs text-amber-700 mt-0.5">
+                          Jawabanmu masih tersimpan sementara (30 detik). Klik untuk lanjut!
+                        </div>
+                      </button>
+                    )}
+
+                  <div className="space-y-2.5">
+                    <button
+                      type="button"
+                      disabled={isGeneratingVariation}
+                      onClick={() =>
+                        startQuizWithQuestions(
+                          packageChoiceModal,
+                          packageChoiceModal.questions,
+                          '',
+                          true
+                        )
+                      }
+                      className="w-full p-4 rounded-2xl border-2 border-slate-200 hover:border-indigo-500 text-left transition-all bg-slate-50 hover:bg-indigo-50/40"
+                    >
+                      <div className="font-extrabold text-sm text-slate-900">
+                        📝 Kerjakan Paket Soal Utama ({packageChoiceModal.questions.length} Soal)
+                      </div>
+                      <div className="text-xs text-slate-500 mt-0.5">
+                        {packageChoiceModal.bestScore !== null
+                          ? `Nilai terbaikmu sebelumnya: ${packageChoiceModal.bestScore}`
+                          : 'Mulai kerjakan dari nomor 1'}
+                      </div>
+                    </button>
+
+                    {Array.isArray(packageChoiceModal.variationQuestions) &&
+                      packageChoiceModal.variationQuestions.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={isGeneratingVariation}
+                          onClick={() =>
+                            startQuizWithQuestions(
+                              packageChoiceModal,
+                              packageChoiceModal.variationQuestions,
+                              'Soal Baru (Variasi)',
+                              true
+                            )
+                          }
+                          className="w-full p-4 rounded-2xl border-2 border-emerald-200 hover:border-emerald-500 text-left transition-all bg-emerald-50/60 hover:bg-emerald-50"
+                        >
+                          <div className="font-extrabold text-sm text-emerald-900">
+                            🌟 Kerjakan Soal Baru / Variasi ({packageChoiceModal.variationQuestions.length} Soal)
+                          </div>
+                          <div className="text-xs text-emerald-700 mt-0.5">
+                            Topik & kisi-kisi sama, angka dan cerita soal baru!
+                          </div>
+                        </button>
+                      )}
+
+                    {isAdminUnlocked && (
+                      <button
+                        type="button"
+                        disabled={isGeneratingVariation}
+                        onClick={() => handleGenerateVariationInsidePackage(packageChoiceModal)}
+                        className="w-full py-3 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 text-white font-extrabold text-xs sm:text-sm shadow-md hover:brightness-105"
+                      >
+                        {isGeneratingVariation
+                          ? '⏳ Sedang Membuat Variasi Soal Baru...'
+                          : '✨ Buat Variasi Soal Baru dengan AI'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* ================================================================
+                VIEW 1: LIBRARY / DAFTAR BANK SOAL
+               ================================================================ */}
+            {activeView === 'library' && (
+              <main className="max-w-6xl mx-auto px-4 pt-6 space-y-6">
+                {/* Filter Kelas & Semester */}
+                <div className="bg-white/10 backdrop-blur-md border border-white/15 rounded-3xl p-4 sm:p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-base sm:text-lg font-extrabold text-white">
+                        📚 Pilih Kelas & Semester
+                      </h2>
+                      <p className="text-xs text-indigo-200">
+                        Pilih paket latihan sesuai kelasmu lalu mulai berlatih!
+                      </p>
+                    </div>
+                    <div className="inline-flex p-1 rounded-2xl bg-slate-950/40 border border-white/10">
+                      {[1, 2].map((sem) => (
+                        <button
+                          key={sem}
+                          type="button"
+                          onClick={() => setSelectedSemester(sem)}
+                          className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-all ${
+                            selectedSemester === sem
+                              ? 'bg-amber-400 text-slate-950 shadow'
+                              : 'text-indigo-200 hover:text-white'
+                          }`}
+                        >
+                          Semester {sem}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                    {[1, 2, 3, 4, 5, 6].map((grade) => (
+                      <button
+                        key={grade}
+                        type="button"
+                        onClick={() => setSelectedGrade(grade)}
+                        className={`py-2.5 px-3 rounded-2xl text-xs sm:text-sm font-extrabold border transition-all ${
+                          selectedGrade === grade
+                            ? 'bg-indigo-600 border-indigo-400 text-white shadow-lg shadow-indigo-600/30'
+                            : 'bg-white/5 border-white/10 text-indigo-100 hover:bg-white/10'
+                        }`}
+                      >
+                        Kelas {grade}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Daftar Kartu Paket Soal */}
+                {filteredPackages.length === 0 ? (
+                  <div className="bg-white/10 backdrop-blur-md border border-white/15 rounded-3xl p-8 sm:p-12 text-center space-y-3">
+                    <div className="text-4xl">📭</div>
+                    <h3 className="text-lg font-extrabold text-white">
+                      Belum Ada Paket Soal untuk Kelas {selectedGrade} Semester {selectedSemester}
+                    </h3>
+                    <p className="text-xs sm:text-sm text-indigo-200 max-w-md mx-auto">
+                      {isAdminUnlocked
+                        ? 'Klik tombol "+ Upload PDF Kisi-Kisi" di pojok kanan atas untuk membuat paket soal baru dengan AI.'
+                        : 'Orang tua/guru dapat membuka Mode Admin untuk mengunggah kisi-kisi PDF dan membuat soal otomatis.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {filteredPackages.map((pkg) => {
+                      const pgCount = pkg.questions.filter((q) => q.type === 'pg').length;
+                      const essayCount = pkg.questions.filter((q) => q.type === 'essay').length;
+                      const hasVar =
+                        Array.isArray(pkg.variationQuestions) && pkg.variationQuestions.length > 0;
+
+                      return (
+                        <div
+                          key={pkg.id}
+                          className="bg-white text-slate-800 rounded-3xl p-5 border-2 border-white/80 shadow-xl flex flex-col justify-between gap-4"
+                        >
+                          <div className="space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="px-3 py-1 rounded-full text-xs font-extrabold bg-indigo-100 text-indigo-700">
+                                {pkg.subject}
+                              </span>
+                              {pkg.bestScore !== null && pkg.bestScore !== undefined ? (
+                                <span className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-emerald-100 text-emerald-700">
+                                  🏆 Nilai Terbaik: {pkg.bestScore}
+                                </span>
+                              ) : (
+                                <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-500">
+                                  Belum Dikerjakan
+                                </span>
+                              )}
+                            </div>
+
+                            <h3 className="text-base sm:text-lg font-extrabold text-slate-900 leading-snug">
+                              {pkg.title}
+                            </h3>
+
+                            <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-500">
+                              <span>📝 {pgCount} PG</span>
+                              <span>•</span>
+                              <span>✍️ {essayCount} Esai</span>
+                              {hasVar && (
+                                <>
+                                  <span>•</span>
+                                  <span className="text-emerald-600 font-extrabold">
+                                    🌟 Ada Soal Baru
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+                            <button
+                              type="button"
+                              onClick={() => handleClickMulaiLatihan(pkg)}
+                              className="flex-1 py-3 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:brightness-105 text-white font-extrabold text-sm shadow-md transition-all"
+                            >
+                              🚀 Mulai Latihan
+                            </button>
+                            {isAdminUnlocked && !pkg.isBuiltin && (
+                              <button
+                                type="button"
+                                onClick={() => setPackageToDelete(pkg)}
+                                className="p-3 rounded-2xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-extrabold text-sm border border-rose-200"
+                                title="Hapus Paket Soal"
+                              >
+                                🗑️
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </main>
+            )}
+
+            {/* ================================================================
+                VIEW 2: QUIZ / HALAMAN PENGERJAAN SOAL
+               ================================================================ */}
+            {activeView === 'quiz' && currentQuestion && (
+              <main className="max-w-6xl mx-auto px-3 sm:px-4 pt-3 sm:pt-5">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                  {/* KARTU SOAL UTAMA */}
+                  <section className="lg:col-span-8 bg-white text-slate-800 rounded-3xl p-4 sm:p-6 shadow-2xl border-2 border-indigo-100 space-y-3 sm:space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="px-3 py-1 rounded-full text-xs font-extrabold bg-indigo-600 text-white">
+                          Soal {currentIdx + 1} / {activePackage.questions.length}
+                        </span>
+                        <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-100 text-slate-600">
+                          {currentQuestion.unit}
+                        </span>
+                      </div>
+                      <span className="text-xs font-bold text-slate-500">
+                        Terjawab: {answeredCount}/{activePackage.questions.length}
+                      </span>
+                    </div>
+
+                    {/* Ilustrasi Visual Emoji */}
+                    {(currentQuestion.visualEmoji || currentQuestion.visualCaption) && (
+                      <div className="p-2.5 sm:p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-100 flex items-center gap-3">
+                        <div className="text-2xl sm:text-3xl shrink-0">
+                          {currentQuestion.visualEmoji || '📘'}
+                        </div>
+                        <p className="text-xs font-semibold text-indigo-900 leading-snug">
+                          {currentQuestion.visualCaption}
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Teks Pertanyaan */}
+                    <div className="text-sm sm:text-base font-extrabold text-slate-900 whitespace-pre-line leading-relaxed">
+                      {currentQuestion.question}
+                    </div>
+
+                    {/* Pilihan Jawaban PG atau Input Esai */}
+                    {currentQuestion.type === 'pg' ? (
+                      <div className="space-y-2">
+                        {currentQuestion.options.map((opt) => {
+                          const isSelected = answers[currentQuestion.id] === opt.key;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() =>
+                                setAnswers((prev) => ({ ...prev, [currentQuestion.id]: opt.key }))
+                              }
+                              className={`w-full p-3 sm:p-3.5 rounded-2xl border-2 text-left flex items-center gap-3 transition-all ${
+                                isSelected
+                                  ? 'border-indigo-600 bg-indigo-50 text-indigo-950 shadow-sm'
+                                  : 'border-slate-200 hover:border-indigo-300 bg-white text-slate-800'
+                              }`}
+                            >
+                              <span
+                                className={`w-8 h-8 rounded-xl flex items-center justify-center font-extrabold text-xs shrink-0 ${
+                                  isSelected
+                                    ? 'bg-indigo-600 text-white'
+                                    : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {opt.key}
+                              </span>
+                              <span className="text-xs sm:text-sm font-bold leading-snug">
+                                {opt.text}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <label className="block text-xs font-extrabold uppercase text-slate-500">
+                          Ketik Jawaban Singkatmu di Sini:
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={answers[currentQuestion.id] || ''}
+                          onChange={(e) =>
+                            setAnswers((prev) => ({
+                              ...prev,
+                              [currentQuestion.id]: e.target.value
+                            }))
+                          }
+                          placeholder="Tulis jawabanmu di sini..."
+                          className="w-full p-3.5 rounded-2xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
+                        />
+                      </div>
+                    )}
+
+                    {/* BARIS TOMBOL NAVIGASI BAWAH (KIRI: SEBELUMNYA | TENGAH: RAGU | KANAN: SELANJUTNYA) */}
+                    <div className="pt-3 border-t border-slate-100 grid grid-cols-3 items-center gap-2">
+                      <div className="flex justify-start">
+                        <button
+                          type="button"
+                          disabled={currentIdx === 0}
+                          onClick={() => setCurrentIdx((i) => Math.max(0, i - 1))}
+                          className={`px-3 sm:px-4 py-2.5 rounded-xl font-extrabold text-xs sm:text-sm border ${
+                            currentIdx === 0
+                              ? 'border-slate-100 text-slate-300 cursor-not-allowed'
+                              : 'border-slate-200 text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          ← Sebelumnya
+                        </button>
+                      </div>
+
+                      <div className="flex justify-center">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setUnsureFlags((prev) => ({
+                              ...prev,
+                              [currentQuestion.id]: !prev[currentQuestion.id]
+                            }))
+                          }
+                          className={`px-3 sm:px-4 py-2.5 rounded-xl font-extrabold text-xs sm:text-sm border transition-all ${
+                            unsureFlags[currentQuestion.id]
+                              ? 'bg-amber-400 border-amber-500 text-slate-950'
+                              : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+                          }`}
+                        >
+                          ❓ Ragu-ragu
+                        </button>
+                      </div>
+
+                      <div className="flex justify-end">
+                        {currentIdx < activePackage.questions.length - 1 ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCurrentIdx((i) =>
+                                Math.min(activePackage.questions.length - 1, i + 1)
+                              )
+                            }
+                            className="px-3 sm:px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs sm:text-sm shadow"
+                          >
+                            Selanjutnya →
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setShowSubmitConfirm(true)}
+                            className="px-3 sm:px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm shadow"
+                          >
+                            ✅ Kumpulkan
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* PANEL NAVIGASI NOMOR SOAL */}
+                  <aside className="lg:col-span-4 bg-white/10 backdrop-blur-md border border-white/15 rounded-3xl p-4 sm:p-5 space-y-4">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-sm font-extrabold text-white">Navigasi Nomor Soal</h3>
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-white/15 text-indigo-100">
+                        {answeredCount}/{activePackage.questions.length}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-5 gap-2">
+                      {activePackage.questions.map((q, idx) => {
+                        const isCurrent = idx === currentIdx;
+                        const isAnswered = Boolean(answers[q.id] && answers[q.id].trim());
+                        const isUnsure = Boolean(unsureFlags[q.id]);
+
+                        let btnStyle = 'bg-white/10 border-white/15 text-indigo-100';
+                        if (isUnsure) {
+                          btnStyle = 'bg-amber-400 border-amber-300 text-slate-950';
+                        } else if (isAnswered) {
+                          btnStyle = 'bg-emerald-500 border-emerald-400 text-white';
+                        }
+
+                        return (
+                          <button
+                            key={q.id}
+                            type="button"
+                            onClick={() => setCurrentIdx(idx)}
+                            className={`py-2.5 rounded-xl font-extrabold text-xs border transition-all ${btnStyle} ${
+                              isCurrent ? 'ring-2 ring-white scale-105' : ''
+                            }`}
+                          >
+                            {idx + 1}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowSubmitConfirm(true)}
+                      className="w-full py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-600 text-white font-extrabold text-sm shadow-lg"
+                    >
+                      ✅ Kumpulkan & Cek Nilai
+                    </button>
+                  </aside>
+                </div>
+              </main>
+            )}
+
+            {/* ================================================================
+                VIEW 3: RESULTS / HASIL & PEMBAHASAN LENGKAP
+               ================================================================ */}
+            {activeView === 'results' && gradingResults && (
+              <main className="max-w-4xl mx-auto px-4 pt-6 space-y-6">
+                <div className="bg-white text-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl border-2 border-indigo-100 text-center space-y-4">
+                  <div className="text-5xl">
+                    {gradingResults.finalScore >= 85
+                      ? '🏆'
+                      : gradingResults.finalScore >= 70
+                      ? '🌟'
+                      : '💪'}
+                  </div>
+                  <div>
+                    <p className="text-xs font-extrabold uppercase tracking-wider text-indigo-600">
+                      Hasil Latihan • {elapsedDurationText}
+                    </p>
+                    <h2 className="text-3xl sm:text-4xl font-extrabold text-slate-900 mt-1">
+                      Nilai Kamu: {gradingResults.finalScore}
+                    </h2>
+                    <p className="text-sm text-slate-600 mt-1">
+                      Benar <strong>{gradingResults.correctCount}</strong> dari{' '}
+                      <strong>{gradingResults.totalQuestions}</strong> soal (+{gradingResults.earnedStars}{' '}
+                      XP ⭐)
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap justify-center gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveView('library');
+                        if (activePackage) setPackageChoiceModal(activePackage);
+                      }}
+                      className="px-5 py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm shadow-md"
+                    >
+                      🔄 Ulangi / Pilih Versi Soal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigateToView('library')}
+                      className="px-5 py-3 rounded-2xl border-2 border-slate-200 hover:bg-slate-100 text-slate-700 font-extrabold text-sm"
+                    >
+                      📚 Kembali ke Bank Soal
+                    </button>
+                  </div>
+                </div>
+
+                {/* Pembahasan Per Nomor */}
+                <div className="space-y-4">
+                  {gradingResults.items.map((item) => (
+                    <div
+                      key={item.id}
+                      className="bg-white text-slate-800 rounded-3xl p-5 sm:p-6 shadow-xl border-2 border-slate-100 space-y-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="px-3 py-1 rounded-full text-xs font-extrabold bg-slate-900 text-white">
+                          Soal No. {item.number}
+                        </span>
+                        <span
+                          className={`px-3 py-1 rounded-full text-xs font-extrabold ${
+                            item.isCorrect
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-rose-100 text-rose-700'
+                          }`}
+                        >
+                          {item.isCorrect ? `✅ Benar (${item.score})` : `❌ Perlu Diperbaiki (${item.score})`}
+                        </span>
+                      </div>
+
+                      <p className="text-sm sm:text-base font-extrabold text-slate-900 whitespace-pre-line">
+                        {item.question}
+                      </p>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs sm:text-sm">
+                        <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                          <div className="font-bold text-slate-500 text-xs">Jawaban Kamu:</div>
+                          <div className="font-extrabold text-slate-900 mt-0.5">
+                            {item.userAnswerDisplay}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-2xl bg-sky-50 border border-sky-200">
+                          <div className="font-bold text-sky-700 text-xs">Kunci Jawaban:</div>
+                          <div className="font-extrabold text-sky-950 mt-0.5">
+                            {item.correctAnswerDisplay}
+                          </div>
+                        </div>
+                      </div>
+
+                      {item.aiFeedback && (
+                        <div className="p-3 rounded-2xl bg-purple-50 border border-purple-200 text-xs font-bold text-purple-900">
+                          ✨ Catatan Guru AI: {item.aiFeedback}
+                        </div>
+                      )}
+
+                      <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200 text-xs text-emerald-950 whitespace-pre-line leading-relaxed">
+                        <strong>💡 Pembahasan:</strong>
+                        {'\n'}
+                        {item.explanation}
+                      </div>
+
+                      {item.trapWarning && (
+                        <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                          <strong>⚠️ Awas Jebakan:</strong> {item.trapWarning}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </main>
             )}
 
             {/* MODAL KONFIRMASI HAPUS */}
@@ -2974,7 +2531,7 @@ Buat tepat ${safePgCount} soal Pilihan Ganda (type: "pg") dan ${safeEssayCount} 
             )}
           </div>
 
-          <footer className="py-5 px-4 text-center text-xs font-bold text-indigo-200/75 border-t border-white/10 bg-[#12132e]/80 backdrop-blur-md">
+          <footer className="py-5 px-4 text-center text-xs font-bold text-indigo-200/75 border-t border-white/10 bg-[#12132e]/80 backdrop-blur-md mt-10">
             Copyright Tommydomeh 2026
           </footer>
         </div>
