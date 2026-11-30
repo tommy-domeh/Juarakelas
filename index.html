@@ -434,11 +434,18 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
           ? {
               ...payload,
               generationConfig: {
+                maxOutputTokens: 8192,
                 ...(payload.generationConfig || {}),
                 thinkingConfig: { thinkingBudget: 0 }
               }
             }
-          : payload;
+          : {
+              ...payload,
+              generationConfig: {
+                maxOutputTokens: 8192,
+                ...(payload.generationConfig || {})
+              }
+            };
 
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
           try {
@@ -473,6 +480,88 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
       }
 
       throw lastError || new Error('Gagal menghubungi server Gemini.');
+    }
+
+    function parseJsonLenient(rawText) {
+      let cleaned = String(rawText || '').trim();
+      cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+
+      try {
+        return JSON.parse(cleaned);
+      } catch (_) {}
+
+      // Coba perbaiki tanda kutip ganda (") tak ter-escape di dalam nilai string JSON
+      let fixedQuotes = '';
+      let inString = false;
+      let escaped = false;
+      for (let i = 0; i < cleaned.length; i++) {
+        const ch = cleaned[i];
+        if (escaped) {
+          fixedQuotes += ch;
+          escaped = false;
+          continue;
+        }
+        if (ch === '\\') {
+          fixedQuotes += ch;
+          escaped = true;
+          continue;
+        }
+        if (ch === '"') {
+          if (!inString) {
+            inString = true;
+            fixedQuotes += ch;
+          } else {
+            let j = i + 1;
+            while (j < cleaned.length && /\s/.test(cleaned[j])) j++;
+            const nextChar = cleaned[j] || '';
+            if (nextChar === ':' || nextChar === ',' || nextChar === ']' || nextChar === '}' || j >= cleaned.length) {
+              inString = false;
+              fixedQuotes += ch;
+            } else {
+              fixedQuotes += '\\"';
+            }
+          }
+          continue;
+        }
+        if (inString && (ch === '\n' || ch === '\r')) {
+          fixedQuotes += ch === '\n' ? '\\n' : '';
+          continue;
+        }
+        fixedQuotes += ch;
+      }
+
+      try {
+        return JSON.parse(fixedQuotes);
+      } catch (_) {}
+
+      // Jika terpotong di tengah array karena jumlah soal banyak, ambil objek lengkap yang sudah selesai
+      const startArr = fixedQuotes.indexOf('[');
+      if (startArr !== -1) {
+        let depth = 0;
+        let strOpen = false;
+        let esc = false;
+        let lastValidObjEnd = -1;
+        for (let i = startArr; i < fixedQuotes.length; i++) {
+          const c = fixedQuotes[i];
+          if (esc) { esc = false; continue; }
+          if (c === '\\') { esc = true; continue; }
+          if (c === '"') { strOpen = !strOpen; continue; }
+          if (strOpen) continue;
+          if (c === '{') depth++;
+          else if (c === '}') {
+            depth--;
+            if (depth === 1) {
+              lastValidObjEnd = i;
+            }
+          }
+        }
+        if (lastValidObjEnd !== -1) {
+          const salvaged = fixedQuotes.slice(startArr, lastValidObjEnd + 1) + ']';
+          return JSON.parse(salvaged);
+        }
+      }
+
+      throw new Error('Format respons AI terpotong atau tidak valid. Coba kurangi jumlah soal (mis. 10-15 soal) lalu klik Generate lagi.');
     }
 
     const NUMBER_WORD_TO_DIGIT = {
@@ -1047,7 +1136,7 @@ Kembalikan HANYA JSON valid berbentuk array objek soal:
           });
 
           const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-          const parsedQuestions = JSON.parse(rawText);
+          const parsedQuestions = parseJsonLenient(rawText);
           if (!Array.isArray(parsedQuestions) || parsedQuestions.length === 0) {
             throw new Error('AI tidak mengembalikan daftar soal yang valid.');
           }
@@ -1092,7 +1181,7 @@ Kembalikan HANYA JSON array objek soal dengan struktur persis sama.`;
             generationConfig: { responseMimeType: 'application/json' }
           });
           const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-          const parsedVar = JSON.parse(rawText);
+          const parsedVar = parseJsonLenient(rawText);
           if (Array.isArray(parsedVar) && parsedVar.length > 0) {
             const updatedPkg = { ...pkg, variationQuestions: parsedVar };
             setPackages((prev) => prev.map((p) => (p.id === pkg.id ? updatedPkg : p)));
