@@ -580,19 +580,15 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
       const [activeHeaderNav, setActiveHeaderNav] = useState('');
       const [infoModalType, setInfoModalType] = useState(null);
 
+      // Jalan pintas rahasia Admin (5x ketuk logo / tahan 2 detik / ?admin=1 / Ctrl+Shift+A)
+      const logoTapCountRef = useRef(0);
+      const logoTapTimerRef = useRef(null);
+      const logoLongPressTimerRef = useRef(null);
+
       const [packageChoiceModal, setPackageChoiceModal] = useState(null);
       const [isGeneratingVariation, setIsGeneratingVariation] = useState(false);
-      const [openedFromChoiceModal, setOpenedFromChoiceModal] = useState(false);
 
-      const savedQuizSessionRef = useRef(null);
-      const [savedSessionTick, setSavedSessionTick] = useState(0);
-
-      const [cloudSyncStatus, setCloudSyncStatus] = useState('connecting');
-      const [cloudSyncErrorDetail, setCloudSyncErrorDetail] = useState('');
-
-      const [selectedGrade, setSelectedGrade] = useState(2);
-      const [selectedSemester, setSelectedSemester] = useState(1);
-
+      // State Bank Soal & Cloud Sync
       const [packages, setPackages] = useState(() => {
         try {
           const saved = localStorage.getItem('jk_packages_v2');
@@ -603,210 +599,89 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
         } catch (e) {}
         return [DEFAULT_BUILTIN_PACKAGE];
       });
-      const [activePackage, setActivePackage] = useState(DEFAULT_BUILTIN_PACKAGE);
+      const [selectedGrade, setSelectedGrade] = useState(2);
+      const [selectedSemester, setSelectedSemester] = useState(1);
+      const [cloudSyncStatus, setCloudSyncStatus] = useState('idle');
+      const [cloudSyncErrorDetail, setCloudSyncErrorDetail] = useState('');
       const [packageToDelete, setPackageToDelete] = useState(null);
 
-      const [currentIdx, setCurrentIdx] = useState(0);
-      const [answers, setAnswers] = useState({});
-      const [unsureFlags, setUnsureFlags] = useState({});
-      const [quizStartTime, setQuizStartTime] = useState(Date.now());
-      const [elapsedDurationText, setElapsedDurationText] = useState('0 menit 0 detik');
-
-      const [timerEnabled, setTimerEnabled] = useState(false);
-      const [timeLeftSeconds, setTimeLeftSeconds] = useState(15 * 60);
-      const [isTimerRunning, setIsTimerRunning] = useState(false);
-
+      // State Upload PDF & Generator AI
       const [showUploadModal, setShowUploadModal] = useState(false);
-      const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
-      const [isGrading, setIsGrading] = useState(false);
-      const [gradingResults, setGradingResults] = useState(null);
-      const [toastMessage, setToastMessage] = useState(null);
-
+      const [inputMode, setInputMode] = useState('pdf');
       const [genGrade, setGenGrade] = useState(2);
       const [genSemester, setGenSemester] = useState(1);
       const [genSubject, setGenSubject] = useState('');
       const [genTitle, setGenTitle] = useState('');
-      const [genPgCount, setGenPgCount] = useState('7');
-      const [genEssayCount, setGenEssayCount] = useState('3');
-      const [inputMode, setInputMode] = useState('pdf');
+      const [genPgCount, setGenPgCount] = useState('10');
+      const [genEssayCount, setGenEssayCount] = useState('5');
+      const [kisiKisiText, setKisiKisiText] = useState(DEFAULT_KISI_KISI);
       const [uploadedPdfName, setUploadedPdfName] = useState('');
       const [uploadedPdfPages, setUploadedPdfPages] = useState(0);
       const [isExtractingPdf, setIsExtractingPdf] = useState(false);
-      const [kisiKisiText, setKisiKisiText] = useState('');
       const [isGenerating, setIsGenerating] = useState(false);
       const [generatorError, setGeneratorError] = useState('');
       const fileInputRef = useRef(null);
 
-      const isHandlingPopStateRef = useRef(false);
-      const lastPopStateTimeRef = useRef(0);
+      // State Pengerjaan Kuis & Hasil
+      const [activePackage, setActivePackage] = useState(null);
+      const [activeVariationLabel, setActiveVariationLabel] = useState('');
+      const [currentIdx, setCurrentIdx] = useState(0);
+      const [answers, setAnswers] = useState({});
+      const [unsureFlags, setUnsureFlags] = useState({});
+      const [quizStartTime, setQuizStartTime] = useState(null);
+      const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
+      const [isGrading, setIsGrading] = useState(false);
+      const [gradingResults, setGradingResults] = useState(null);
+      const savedQuizSessionRef = useRef(null);
 
-      const triggerToast = (msg, type = 'info') => {
-        setToastMessage({ msg, type });
-        setTimeout(() => setToastMessage(null), 3800);
+      const FIRESTORE_RECOMMENDED_RULES = `rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /${FIRESTORE_COLLECTION}/{docId} {
+      allow read: if true;
+      allow write: if request.auth != null;
+    }
+  }
+}`;
+
+      const openModalWithHistory = (setter) => {
+        setter(true);
+        try {
+          window.history.pushState({ modal: true }, '');
+        } catch (e) {}
       };
 
       const navigateToView = (targetView) => {
         setActiveView(targetView);
-        if (!isHandlingPopStateRef.current) {
-          try {
-            window.history.pushState({ view: targetView }, '');
-          } catch (e) {}
+        if (targetView === 'library') {
+          setGradingResults(null);
+          setActivePackage(null);
         }
-      };
-
-      const openModalWithHistory = (setterFn) => {
-        setterFn(true);
-        if (!isHandlingPopStateRef.current) {
-          try {
-            window.history.pushState({ modal: true }, '');
-          } catch (e) {}
-        }
-      };
-
-      useEffect(() => {
         try {
-          window.history.replaceState({ view: 'library' }, '');
+          window.history.pushState({ view: targetView }, '');
         } catch (e) {}
-      }, []);
+      };
 
-      useEffect(() => {
-        const handlePopState = () => {
-          const now = Date.now();
-          if (now - lastPopStateTimeRef.current < 350) return;
-          lastPopStateTimeRef.current = now;
-          isHandlingPopStateRef.current = true;
-
-          if (activeView === 'results') {
-            savedQuizSessionRef.current = null;
-            setSavedSessionTick((t) => t + 1);
-            setIsTimerRunning(false);
-            setActiveView('library');
-            if (activePackage) {
-              setPackageChoiceModal(activePackage);
-              setOpenedFromChoiceModal(true);
-            }
-            Promise.resolve().then(() => { isHandlingPopStateRef.current = false; });
-            return;
-          }
-
-          if (showSubmitConfirm) {
-            setShowSubmitConfirm(false);
-            Promise.resolve().then(() => { isHandlingPopStateRef.current = false; });
-            return;
-          }
-          if (packageToDelete) {
-            setPackageToDelete(null);
-            Promise.resolve().then(() => { isHandlingPopStateRef.current = false; });
-            return;
-          }
-          if (showUploadModal && !isGenerating) {
-            setShowUploadModal(false);
-            Promise.resolve().then(() => { isHandlingPopStateRef.current = false; });
-            return;
-          }
-          if (showSettingsModal) {
-            setShowSettingsModal(false);
-            Promise.resolve().then(() => { isHandlingPopStateRef.current = false; });
-            return;
-          }
-          if (showAdminLoginModal) {
-            setShowAdminLoginModal(false);
-            Promise.resolve().then(() => { isHandlingPopStateRef.current = false; });
-            return;
-          }
-          if (infoModalType) {
-            setInfoModalType(null);
-            Promise.resolve().then(() => { isHandlingPopStateRef.current = false; });
-            return;
-          }
-          if (packageChoiceModal && !isGeneratingVariation) {
-            setPackageChoiceModal(null);
-            setOpenedFromChoiceModal(false);
-            Promise.resolve().then(() => { isHandlingPopStateRef.current = false; });
-            return;
-          }
-
-          if (activeView === 'quiz') {
-            savedQuizSessionRef.current = {
-              pkgId: activePackage?.id,
-              answers: { ...answers },
-              unsureFlags: { ...unsureFlags },
-              currentIdx,
-              quizStartTime,
-              savedAt: Date.now()
-            };
-            setSavedSessionTick((t) => t + 1);
-            setIsTimerRunning(false);
-            setActiveView('library');
-            if (activePackage) {
-              setPackageChoiceModal(activePackage);
-              setOpenedFromChoiceModal(true);
-            }
-            Promise.resolve().then(() => { isHandlingPopStateRef.current = false; });
-            return;
-          }
-
-          Promise.resolve().then(() => { isHandlingPopStateRef.current = false; });
-        };
-
-        window.addEventListener('popstate', handlePopState);
-        return () => window.removeEventListener('popstate', handlePopState);
-      }, [
-        activeView,
-        activePackage,
-        answers,
-        unsureFlags,
-        currentIdx,
-        quizStartTime,
-        openedFromChoiceModal,
-        showSubmitConfirm,
-        packageToDelete,
-        showUploadModal,
-        isGenerating,
-        showSettingsModal,
-        showAdminLoginModal,
-        infoModalType,
-        packageChoiceModal,
-        isGeneratingVariation
-      ]);
-
-      useEffect(() => {
-        if (!savedQuizSessionRef.current) return;
-        const remaining = 30 * 1000 - (Date.now() - savedQuizSessionRef.current.savedAt);
-        if (remaining <= 0) {
-          savedQuizSessionRef.current = null;
-          setSavedSessionTick((t) => t + 1);
-          return;
-        }
-        const timer = setTimeout(() => {
-          savedQuizSessionRef.current = null;
-          setSavedSessionTick((t) => t + 1);
-        }, remaining);
-        return () => clearTimeout(timer);
-      }, [savedSessionTick]);
-
-      useEffect(() => {
-        localStorage.setItem('jk_xp', String(xpStars));
-      }, [xpStars]);
-
+      // Simpan daftar paket & bestScore ke localStorage
       useEffect(() => {
         try {
           localStorage.setItem('jk_packages_v2', JSON.stringify(packages));
         } catch (e) {}
       }, [packages]);
 
+      // Pantau status Firebase Auth
       useEffect(() => {
         if (!firebaseAuth) return;
-        const unsubscribeAuth = firebaseAuth.onAuthStateChanged((user) => {
+        const unsubscribe = firebaseAuth.onAuthStateChanged((user) => {
           if (user) {
-            const emailLower = (user.email || '').toLowerCase();
+            const userEmail = (user.email || '').toLowerCase();
             if (
               ADMIN_ALLOWED_EMAILS.length > 0 &&
-              !ADMIN_ALLOWED_EMAILS.map((e) => e.toLowerCase()).includes(emailLower)
+              !ADMIN_ALLOWED_EMAILS.map((e) => e.toLowerCase()).includes(userEmail)
             ) {
               firebaseAuth.signOut();
               setAdminUser(null);
-              setLoginErrorMsg(`Akun ${user.email} tidak terdaftar sebagai Admin.`);
+              setLoginErrorMsg('Email ini tidak terdaftar sebagai Admin.');
               return;
             }
             setAdminUser(user);
@@ -814,85 +689,59 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
             setAdminUser(null);
           }
         });
-        return () => unsubscribeAuth();
-      }, []);
-
-      useEffect(() => {
-        if (!firestoreDb) {
-          setCloudSyncStatus('offline');
-          return;
-        }
-
-        const unsubscribe = firestoreDb.collection(FIRESTORE_COLLECTION).onSnapshot(
-          (snapshot) => {
-            const cloudList = [];
-            snapshot.forEach((doc) => {
-              const data = doc.data();
-              if (data && Array.isArray(data.questions)) {
-                cloudList.push({ ...data, id: doc.id });
-              }
-            });
-
-            if (cloudList.length === 0) {
-              savePackageToCloud(DEFAULT_BUILTIN_PACKAGE).then((res) => {
-                if (res.ok) {
-                  setCloudSyncStatus('synced');
-                  setCloudSyncErrorDetail('');
-                } else {
-                  setCloudSyncStatus('offline');
-                  setCloudSyncErrorDetail(res.reason || 'Izin tulis Firestore ditolak');
-                }
-              });
-            } else {
-              setCloudSyncStatus('synced');
-              setCloudSyncErrorDetail('');
-              setPackages((prevLocal) => {
-                const cloudIds = new Set(cloudList.map((c) => c.id));
-                const localOnly = prevLocal.filter((l) => !cloudIds.has(l.id));
-                localOnly.forEach((item) => savePackageToCloud(item));
-                const combined = [...cloudList, ...localOnly];
-                combined.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-                return combined;
-              });
-            }
-          },
-          (error) => {
-            setCloudSyncStatus('offline');
-            setCloudSyncErrorDetail(`[${error?.code || 'error'}] ${error?.message || 'Gagal terhubung ke Firestore'}`);
-          }
-        );
-
         return () => unsubscribe();
       }, []);
 
-      const handleManualSyncAllToCloud = async () => {
-        if (!firestoreDb) {
-          triggerToast('Firebase SDK belum termuat.', 'warning');
-          return;
-        }
-        setCloudSyncStatus('connecting');
-        let lastFailReason = '';
-        for (const pkg of packages) {
-          const res = await savePackageToCloud(pkg);
-          if (!res.ok) lastFailReason = res.reason;
-        }
-        if (!lastFailReason) {
-          setCloudSyncStatus('synced');
-          setCloudSyncErrorDetail('');
-          triggerToast('Semua paket soal berhasil disinkronkan ke Cloud iPad, iOS & Android!', 'success');
-        } else {
-          setCloudSyncStatus('offline');
-          setCloudSyncErrorDetail(lastFailReason);
-          triggerToast('Gagal sinkron: cek Firestore Rules di Firebase Console.', 'warning');
-        }
-      };
+      // Sinkronisasi Real-time dari Cloud Firestore
+      useEffect(() => {
+        if (!firestoreDb) return;
+        const unsubscribe = firestoreDb
+          .collection(FIRESTORE_COLLECTION)
+          .onSnapshot(
+            (snapshot) => {
+              const cloudDocs = [];
+              snapshot.forEach((doc) => {
+                const data = doc.data();
+                if (data && Array.isArray(data.questions) && data.questions.length > 0) {
+                  cloudDocs.push(data);
+                }
+              });
+              if (cloudDocs.length > 0) {
+                setPackages((prevLocal) => {
+                  const localScoreMap = {};
+                  prevLocal.forEach((p) => {
+                    if (p.bestScore !== null && p.bestScore !== undefined) {
+                      localScoreMap[p.id] = p.bestScore;
+                    }
+                  });
+                  const mergedMap = new Map();
+                  prevLocal.forEach((p) => mergedMap.set(p.id, p));
+                  cloudDocs.forEach((cp) => {
+                    const preservedScore =
+                      localScoreMap[cp.id] !== undefined ? localScoreMap[cp.id] : cp.bestScore ?? null;
+                    mergedMap.set(cp.id, { ...cp, bestScore: preservedScore });
+                  });
+                  return Array.from(mergedMap.values()).sort(
+                    (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
+                  );
+                });
+              }
+              setCloudSyncStatus('synced');
+              setCloudSyncErrorDetail('');
+            },
+            (err) => {
+              setCloudSyncStatus('error');
+              setCloudSyncErrorDetail(err?.message || 'Gagal membaca Firestore');
+            }
+          );
+        return () => unsubscribe();
+      }, []);
 
       const handleOpenAdminButton = () => {
         if (isAdminUnlocked) {
           setTempApiKeyInput(geminiApiKey);
           setTempRememberKey(rememberApiKeyDevice);
           setShowApiKeyPlain(false);
-          setCopiedRulesNotice(false);
           openModalWithHistory(setShowSettingsModal);
         } else {
           setAdminEmailInput('');
@@ -904,28 +753,17 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
 
       const handleGoogleAdminLogin = async () => {
         if (!firebaseAuth) {
-          setLoginErrorMsg('Firebase Auth belum termuat di browser.');
+          setLoginErrorMsg('Firebase Auth belum tersedia di lingkungan ini.');
           return;
         }
         setIsAuthenticatingAdmin(true);
         setLoginErrorMsg('');
         try {
           const provider = new firebase.auth.GoogleAuthProvider();
-          const result = await firebaseAuth.signInWithPopup(provider);
-          const emailLower = (result.user?.email || '').toLowerCase();
-          if (
-            ADMIN_ALLOWED_EMAILS.length > 0 &&
-            !ADMIN_ALLOWED_EMAILS.map((e) => e.toLowerCase()).includes(emailLower)
-          ) {
-            await firebaseAuth.signOut();
-            setLoginErrorMsg(`Email ${result.user?.email} bukan email Admin yang diizinkan.`);
-            setIsAuthenticatingAdmin(false);
-            return;
-          }
+          await firebaseAuth.signInWithPopup(provider);
           setShowAdminLoginModal(false);
-          triggerToast(`Mode Admin aktif (${result.user?.email})!`, 'success');
         } catch (err) {
-          setLoginErrorMsg(err?.message || 'Gagal masuk dengan Google.');
+          setLoginErrorMsg(err?.message || 'Gagal login dengan Google.');
         } finally {
           setIsAuthenticatingAdmin(false);
         }
@@ -934,191 +772,233 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
       const handleSubmitAdminLogin = async (e) => {
         e.preventDefault();
         if (!firebaseAuth) {
-          setLoginErrorMsg('Firebase Auth belum termuat di browser.');
+          setLoginErrorMsg('Firebase Auth belum tersedia di lingkungan ini.');
           return;
         }
         setIsAuthenticatingAdmin(true);
         setLoginErrorMsg('');
         try {
-          const result = await firebaseAuth.signInWithEmailAndPassword(
+          await firebaseAuth.signInWithEmailAndPassword(
             adminEmailInput.trim(),
             loginPasswordInput
           );
-          const emailLower = (result.user?.email || '').toLowerCase();
-          if (
-            ADMIN_ALLOWED_EMAILS.length > 0 &&
-            !ADMIN_ALLOWED_EMAILS.map((e) => e.toLowerCase()).includes(emailLower)
-          ) {
-            await firebaseAuth.signOut();
-            setLoginErrorMsg(`Email ${result.user?.email} bukan email Admin yang diizinkan.`);
-            setIsAuthenticatingAdmin(false);
-            return;
-          }
           setShowAdminLoginModal(false);
           setLoginPasswordInput('');
-          triggerToast(`Mode Admin aktif (${result.user?.email})!`, 'success');
         } catch (err) {
-          setLoginErrorMsg('Email atau password Admin Firebase salah, atau akun belum dibuat di Firebase Console.');
+          setLoginErrorMsg(err?.message || 'Email atau password Admin salah.');
         } finally {
           setIsAuthenticatingAdmin(false);
         }
       };
 
       const handleLockAdmin = async () => {
-        if (firebaseAuth) {
-          try {
-            await firebaseAuth.signOut();
-          } catch (e) {}
-        }
+        try {
+          if (firebaseAuth) await firebaseAuth.signOut();
+        } catch (e) {}
         setAdminUser(null);
         setShowSettingsModal(false);
-        triggerToast('Berhasil logout & Mode Admin dikunci.', 'info');
+        setShowUploadModal(false);
+        setActiveHeaderNav('');
       };
 
       const handleSaveSettings = (e) => {
         e.preventDefault();
-        const cleanedKey = tempApiKeyInput.trim();
-        setGeminiApiKey(cleanedKey);
+        const trimmed = tempApiKeyInput.trim();
+        setGeminiApiKey(trimmed);
         setRememberApiKeyDevice(tempRememberKey);
-
-        if (cleanedKey) {
-          sessionStorage.setItem('jk_gemini_key', cleanedKey);
-          if (tempRememberKey) {
-            localStorage.setItem('jk_gemini_key', cleanedKey);
-            localStorage.setItem('jk_remember_key', 'true');
+        try {
+          if (trimmed) {
+            sessionStorage.setItem('jk_gemini_key', trimmed);
+            if (tempRememberKey) {
+              localStorage.setItem('jk_gemini_key', trimmed);
+              localStorage.setItem('jk_remember_key', 'true');
+            } else {
+              localStorage.removeItem('jk_gemini_key');
+              localStorage.setItem('jk_remember_key', 'false');
+            }
           } else {
+            sessionStorage.removeItem('jk_gemini_key');
             localStorage.removeItem('jk_gemini_key');
             localStorage.setItem('jk_remember_key', 'false');
           }
-        } else {
-          sessionStorage.removeItem('jk_gemini_key');
-          localStorage.removeItem('jk_gemini_key');
-          localStorage.setItem('jk_remember_key', 'false');
-        }
-
+        } catch (err) {}
         setShowSettingsModal(false);
-        triggerToast('Pengaturan Admin & Gemini API Key berhasil disimpan!', 'success');
       };
-
-      const FIRESTORE_RECOMMENDED_RULES = `rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /juarakelas_packages/{docId} {
-      allow read: if true;
-      allow write: if request.auth != null;
-    }
-  }
-}`;
 
       const handleCopyFirestoreRules = () => {
-        const tempEl = document.createElement('textarea');
-        tempEl.value = FIRESTORE_RECOMMENDED_RULES;
-        document.body.appendChild(tempEl);
-        tempEl.select();
         try {
+          const ta = document.createElement('textarea');
+          ta.value = FIRESTORE_RECOMMENDED_RULES;
+          document.body.appendChild(ta);
+          ta.select();
           document.execCommand('copy');
+          document.body.removeChild(ta);
           setCopiedRulesNotice(true);
-          setTimeout(() => setCopiedRulesNotice(false), 3000);
+          setTimeout(() => setCopiedRulesNotice(false), 2500);
         } catch (e) {}
-        document.body.removeChild(tempEl);
       };
 
-      const filteredPackages = packages.filter(
-        (p) => Number(p.grade) === Number(selectedGrade) && Number(p.semester) === Number(selectedSemester)
-      );
-
-      const currentQuestion =
-        activePackage && Array.isArray(activePackage.questions)
-          ? activePackage.questions[currentIdx] || null
-          : null;
-
-      const answeredCount =
-        activePackage && Array.isArray(activePackage.questions)
-          ? activePackage.questions.filter((q) => Boolean(answers[q.id] && String(answers[q.id]).trim())).length
-          : 0;
-
-      const unsureCount =
-        activePackage && Array.isArray(activePackage.questions)
-          ? activePackage.questions.filter((q) => Boolean(unsureFlags[q.id])).length
-          : 0;
-
-      const startQuizWithQuestions = (pkg, questionsList, versionLabel = '', fromChoice = false) => {
-        const clonedQuestions = (questionsList || []).map((q) => ({ ...q }));
-        setActivePackage({
-          ...pkg,
-          title: versionLabel ? `${pkg.title} — ${versionLabel}` : pkg.title,
-          questions: clonedQuestions
-        });
-        setCurrentIdx(0);
-        setAnswers({});
-        setUnsureFlags({});
-        setGradingResults(null);
-        setQuizStartTime(Date.now());
-        setTimeLeftSeconds(15 * 60);
-        setIsTimerRunning(timerEnabled);
-        setOpenedFromChoiceModal(fromChoice);
-        setPackageChoiceModal(null);
-        navigateToView('quiz');
+      const handleManualSyncAllToCloud = async () => {
+        if (!isAdminUnlocked) return;
+        setCloudSyncStatus('syncing');
+        let hasErr = false;
+        for (const pkg of packages) {
+          const res = await savePackageToCloud(pkg);
+          if (!res.ok) {
+            hasErr = true;
+            setCloudSyncErrorDetail(res.reason || 'Sync gagal');
+          }
+        }
+        setCloudSyncStatus(hasErr ? 'error' : 'synced');
       };
 
-      const handleClickMulaiLatihan = (pkg) => {
-        setPackageChoiceModal(pkg);
+      const handlePdfFileUpload = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        setIsExtractingPdf(true);
+        setGeneratorError('');
+        try {
+          const res = await extractTextFromPdfFile(file);
+          setUploadedPdfName(file.name);
+          setUploadedPdfPages(res.numPages);
+          if (res.text) {
+            setKisiKisiText(res.text);
+          }
+        } catch (err) {
+          setGeneratorError(err?.message || 'Gagal membaca file PDF.');
+        } finally {
+          setIsExtractingPdf(false);
+        }
       };
 
-      const handleResumeSavedSession = () => {
-        const saved = savedQuizSessionRef.current;
-        if (!saved) return;
-        const targetPkg = packages.find((p) => p.id === saved.pkgId) || packageChoiceModal;
-        if (!targetPkg) return;
-        setActivePackage(targetPkg);
-        setAnswers(saved.answers || {});
-        setUnsureFlags(saved.unsureFlags || {});
-        setCurrentIdx(saved.currentIdx || 0);
-        setQuizStartTime(saved.quizStartTime || Date.now());
-        setPackageChoiceModal(null);
-        navigateToView('quiz');
+      const handleGeneratePackageFromKisi = async (e) => {
+        e.preventDefault();
+        if (!geminiApiKey) {
+          setGeneratorError('Masukkan Gemini API Key terlebih dahulu di Pengaturan Admin (⚙️ admin).');
+          return;
+        }
+        if (!kisiKisiText.trim()) {
+          setGeneratorError('Isi atau unggah teks kisi-kisi terlebih dahulu.');
+          return;
+        }
+        const pgNum = Math.min(30, Math.max(0, Number(genPgCount) || 0));
+        const essayNum = Math.min(20, Math.max(0, Number(genEssayCount) || 0));
+        if (pgNum + essayNum === 0) {
+          setGeneratorError('Jumlah soal PG + Esai minimal 1 soal.');
+          return;
+        }
+
+        setIsGenerating(true);
+        setGeneratorError('');
+        try {
+          const systemPrompt = `Kamu adalah guru SD profesional yang menyusun soal latihan interaktif untuk anak Kelas ${genGrade} SD Semester ${genSemester} mata pelajaran ${genSubject}.
+ATURAN WAJIB:
+1. Buat tepat ${pgNum} soal Pilihan Ganda (type: "pg", opsi A, B, C, D) dan ${essayNum} soal Esai Singkat (type: "essay").
+2. Soal esai HARUS gampang diketik anak di HP/iPad (jawaban singkat 1-4 kata atau angka). JANGAN menyuruh menggambar bentuk bersusun, porogapit, garis bilangan, atau tabel rumit.
+3. Jika jawaban esai terdiri dari beberapa unsur/pola berurutan, tuliskan kunci jawaban (correctAnswer) dengan pemisah koma ringkas, contoh: "Hati, Bintang" (jangan memakai kata penghubung panjang atau tanda titik di akhir).
+4. Sertakan visualEmoji (1-3 emoji relevan), visualCaption, explanation (pembahasan langkah demi langkah ramah anak), dan trapWarning (peringatan jebakan soal).
+5. Balas HANYA JSON valid berbentuk array of objects dengan properti: id, type, unit, visualEmoji, visualCaption, question, options (array {key, text} untuk pg, atau [] untuk essay), correctAnswer, sampleAnswer, explanation, trapWarning.`;
+
+          const payload = {
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `${systemPrompt}\n\nKISI-KISI:\n${kisiKisiText.slice(0, 14000)}`
+                  }
+                ]
+              }
+            ],
+            generationConfig: {
+              temperature: 0.5,
+              responseMimeType: 'application/json'
+            }
+          };
+
+          const result = await fetchGeminiWithRetry(geminiApiKey, payload);
+          const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+          const cleanedJson = rawText.replace(/```json|```/gi, '').trim();
+          const parsedQuestions = JSON.parse(cleanedJson);
+
+          if (!Array.isArray(parsedQuestions) || parsedQuestions.length === 0) {
+            throw new Error('AI tidak mengembalikan daftar soal yang valid.');
+          }
+
+          const newPkg = sanitizePackagePayload({
+            id: `pkg_${Date.now()}`,
+            isBuiltin: false,
+            grade: genGrade,
+            semester: genSemester,
+            subject: genSubject.trim(),
+            title: genTitle.trim(),
+            sourcePdfName: uploadedPdfName || 'Input Teks Kisi-Kisi',
+            createdAt: Date.now(),
+            bestScore: null,
+            questions: parsedQuestions
+          });
+
+          if (!newPkg) {
+            throw new Error('Gagal memvalidasi struktur soal yang dihasilkan.');
+          }
+
+          setPackages((prev) => [newPkg, ...prev]);
+          setSelectedGrade(genGrade);
+          setSelectedSemester(genSemester);
+          await savePackageToCloud(newPkg);
+          setShowUploadModal(false);
+        } catch (err) {
+          setGeneratorError(err?.message || 'Terjadi kesalahan saat membuat soal.');
+        } finally {
+          setIsGenerating(false);
+        }
       };
 
       const handleGenerateVariationInsidePackage = async (pkg) => {
         if (!geminiApiKey) {
-          triggerToast('Masukkan Gemini API Key di Pengaturan Admin terlebih dahulu.', 'warning');
+          setPackageChoiceModal(null);
+          openModalWithHistory(setShowSettingsModal);
           return;
         }
         setIsGeneratingVariation(true);
         try {
-          const sampleQuestionsJson = JSON.stringify(pkg.questions.slice(0, 10));
-          const promptText = `Buat variasi soal baru berdasarkan kisi-kisi/topik soal berikut untuk Kelas ${pkg.grade} SD Semester ${pkg.semester} Mata Pelajaran ${pkg.subject}.
-Ubah angka, nama tokoh, dan konteks cerita sehingga menjadi latihan baru, namun tetap menguji kompetensi yang sama.
-Untuk soal esai ("essay"), buatlah pertanyaan isian singkat atau langkah hitung mendatar yang mudah diketik anak di keyboard HP/iPad (jangan meminta menggambar tabel/porogapit bersusun). Jika jawabannya lebih dari satu item/pola, tuliskan kunci jawaban dipisah koma ringkas (contoh: "Hati, Bintang", bukan "Hati dan Bintang.").
-Kembalikan HANYA JSON array valid berisi objek soal dengan field: id, type ("pg" atau "essay"), unit, visualEmoji, visualCaption, question, options (array of {key, text} jika pg, kosong [] jika essay), correctAnswer, sampleAnswer, explanation, trapWarning.
-Soal referensi:\n${sampleQuestionsJson}`;
+          const pgCount = pkg.questions.filter((q) => q.type === 'pg').length;
+          const essayCount = pkg.questions.filter((q) => q.type === 'essay').length;
+          const summaryTopics = pkg.questions
+            .map((q, i) => `${i + 1}. [${q.type.toUpperCase()}] (${q.unit}) ${q.question}`)
+            .join('\n');
 
-          const data = await fetchGeminiWithRetry(
-            geminiApiKey,
-            {
-              contents: [{ parts: [{ text: promptText }] }],
-              generationConfig: { responseMimeType: 'application/json' }
-            },
-            1
-          );
-          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-          const parsed = JSON.parse(rawText.replace(/```json|```/g, '').trim());
-          if (!Array.isArray(parsed) || parsed.length === 0) {
-            throw new Error('Format soal variasi dari AI tidak valid.');
+          const prompt = `Buat variasi soal BARU yang setara tingkat kesulitannya untuk Kelas ${pkg.grade} SD (${pkg.subject}) berdasarkan daftar soal berikut (${pgCount} PG dan ${essayCount} Esai). Ganti angka, nama tokoh, atau cerita, tetapi pertahankan konsep yang sama.
+ATURAN KUNCI JAWABAN ESAI: Jawaban singkat mudah diketik anak; jika berpola/majemuk pisahkan dengan koma ringkas (contoh: "Hati, Bintang").
+Balas HANYA JSON array of objects (id, type, unit, visualEmoji, visualCaption, question, options, correctAnswer, sampleAnswer, explanation, trapWarning).
+
+SOAL ACUAN:
+${summaryTopics}`;
+
+          const result = await fetchGeminiWithRetry(geminiApiKey, {
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.65,
+              responseMimeType: 'application/json'
+            }
+          });
+
+          const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+          const parsedVar = JSON.parse(rawText.replace(/```json|```/gi, '').trim());
+          if (Array.isArray(parsedVar) && parsedVar.length > 0) {
+            const updatedPkg = {
+              ...pkg,
+              variationQuestions: parsedVar.map((q, idx) => ({
+                ...q,
+                id: q.id || `var_q_${idx + 1}`
+              }))
+            };
+            setPackages((prev) => prev.map((p) => (p.id === pkg.id ? updatedPkg : p)));
+            setPackageChoiceModal(updatedPkg);
+            await savePackageToCloud(updatedPkg);
           }
-          const updatedPkg = {
-            ...pkg,
-            variationQuestions: parsed.map((q, i) => ({
-              ...q,
-              id: `var_${Date.now()}_${i + 1}`
-            }))
-          };
-          setPackages((prev) => prev.map((item) => (item.id === pkg.id ? updatedPkg : item)));
-          setPackageChoiceModal(updatedPkg);
-          savePackageToCloud(updatedPkg);
-          triggerToast('Variasi soal baru berhasil dibuat & disimpan!', 'success');
         } catch (err) {
-          triggerToast(`Gagal membuat variasi soal: ${err.message}`, 'warning');
+          // Abaikan error halus jika gagal
         } finally {
           setIsGeneratingVariation(false);
         }
@@ -1130,312 +1010,255 @@ Soal referensi:\n${sampleQuestionsJson}`;
         setPackages((prev) => prev.filter((p) => p.id !== targetId));
         setPackageToDelete(null);
         await deletePackageFromCloud(targetId);
-        triggerToast('Paket soal berhasil dihapus.', 'info');
       };
 
-      const handlePdfFileUpload = async (e) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        setGeneratorError('');
-        setIsExtractingPdf(true);
-        try {
-          const { text, numPages } = await extractTextFromPdfFile(file);
-          setUploadedPdfName(file.name);
-          setUploadedPdfPages(numPages);
-          setKisiKisiText(text);
-        } catch (err) {
-          setGeneratorError(`Gagal membaca PDF: ${err.message}`);
-        } finally {
-          setIsExtractingPdf(false);
+      const startQuizWithQuestions = (pkg, questionList, variationLabel = '', resetProgress = true) => {
+        const clonedPkg = { ...pkg, questions: questionList };
+        setActivePackage(clonedPkg);
+        setActiveVariationLabel(variationLabel);
+        if (resetProgress) {
+          setCurrentIdx(0);
+          setAnswers({});
+          setUnsureFlags({});
+          setQuizStartTime(Date.now());
         }
+        setGradingResults(null);
+        setPackageChoiceModal(null);
+        navigateToView('quiz');
       };
 
-      const handleGeneratePackageFromKisi = async (e) => {
-        e.preventDefault();
-        setGeneratorError('');
-        if (!geminiApiKey) {
-          setGeneratorError('Gemini API Key belum diisi. Buka Pengaturan Admin untuk menempelkan API Key.');
-          return;
-        }
-        const sourceText = kisiKisiText.trim() || DEFAULT_KISI_KISI;
-        const pgNum = Math.min(30, Math.max(0, parseInt(genPgCount, 10) || 0));
-        const essayNum = Math.min(20, Math.max(0, parseInt(genEssayCount, 10) || 0));
-        if (pgNum + essayNum === 0) {
-          setGeneratorError('Jumlah soal Pilihan Ganda dan Esai tidak boleh keduanya 0.');
-          return;
-        }
+      const handleClickMulaiLatihan = (pkg) => {
+        setPackageChoiceModal(pkg);
+      };
 
-        setIsGenerating(true);
-        try {
-          const systemPrompt = `Kamu adalah guru SD profesional pembuat soal ujian di Indonesia.
-Buatkan paket latihan soal untuk Kelas ${genGrade} SD Semester ${genSemester}, Mata Pelajaran: ${genSubject || 'Umum'}.
-Jumlah soal: ${pgNum} Pilihan Ganda (type: "pg", opsi A, B, C, D) dan ${essayNum} Esai (type: "essay").
-ATURAN PENTING SOAL ESAI: Semua soal esai WAJIB berbentuk isian singkat atau langkah hitung mendatar yang mudah diketik anak di keyboard HP/iPad (JANGAN menyuruh menggambar bentuk bersusun/porogapit, garis bilangan, atau tabel). Jika jawaban terdiri dari beberapa item/pola, tuliskan kunci jawaban dipisah koma ringkas (contoh: "Hati, Bintang", bukan "Hati dan Bintang.").
-Kembalikan HANYA JSON array valid berisi objek dengan properti:
-- id (string unik)
-- type ("pg" atau "essay")
-- unit (topik/bab singkat)
-- visualEmoji (1-3 emoji ilustrasi)
-- visualCaption (deskripsi singkat ilustrasi)
-- question (teks soal jelas)
-- options (array [{key:"A", text:"..."}, ...] untuk pg, atau [] untuk essay)
-- correctAnswer (huruf "A"/"B"/"C"/"D" untuk pg, atau kunci jawaban singkat untuk essay)
-- sampleAnswer (sama dengan correctAnswer)
-- explanation (pembahasan langkah demi langkah yang ringkas & ramah anak)
-- trapWarning (tips menghindari kesalahan umum)
+      const handleResumeSavedSession = () => {
+        const saved = savedQuizSessionRef.current;
+        if (!saved || !packageChoiceModal) return;
+        setActivePackage(saved.pkg);
+        setActiveVariationLabel(saved.variationLabel || '');
+        setCurrentIdx(saved.currentIdx || 0);
+        setAnswers(saved.answers || {});
+        setUnsureFlags(saved.unsureFlags || {});
+        setQuizStartTime(saved.quizStartTime || Date.now());
+        setPackageChoiceModal(null);
+        navigateToView('quiz');
+      };
 
-Materi / Kisi-kisi acuan:
-${sourceText.slice(0, 12000)}`;
-
-          const data = await fetchGeminiWithRetry(
-            geminiApiKey,
-            {
-              contents: [{ parts: [{ text: systemPrompt }] }],
-              generationConfig: { responseMimeType: 'application/json' }
-            },
-            1
-          );
-          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-          const parsedQuestions = JSON.parse(rawText.replace(/```json|```/g, '').trim());
-          if (!Array.isArray(parsedQuestions) || parsedQuestions.length === 0) {
-            throw new Error('AI tidak mengembalikan daftar soal yang valid.');
-          }
-
-          const uniqueId = `pkg_kls${genGrade}_sem${genSemester}_${Date.now()}_${Math.random()
-            .toString(36)
-            .slice(2, 6)}`;
-
-          const newPkg = {
-            id: uniqueId,
-            isBuiltin: false,
-            grade: Number(genGrade),
-            semester: Number(genSemester),
-            subject: genSubject.trim() || 'Umum',
-            title: genTitle.trim() || `Latihan ${genSubject.trim() || 'Umum'} Kelas ${genGrade}`,
-            sourcePdfName: uploadedPdfName || 'Teks Kisi-Kisi',
-            createdAt: Date.now(),
-            bestScore: null,
-            questions: parsedQuestions.map((q, idx) => ({
-              ...q,
-              id: `${uniqueId}_q${idx + 1}`
-            }))
+      // Simpan sesi sementara saat berpindah jawaban di quiz
+      useEffect(() => {
+        if (activeView === 'quiz' && activePackage) {
+          savedQuizSessionRef.current = {
+            pkgId: activePackage.id,
+            pkg: activePackage,
+            variationLabel: activeVariationLabel,
+            currentIdx,
+            answers,
+            unsureFlags,
+            quizStartTime,
+            savedAt: Date.now()
           };
-
-          setPackages((prev) => [newPkg, ...prev]);
-          setSelectedGrade(Number(genGrade));
-          setSelectedSemester(Number(genSemester));
-          setShowUploadModal(false);
-          savePackageToCloud(newPkg);
-          triggerToast('Paket soal baru berhasil dibuat & disimpan!', 'success');
-        } catch (err) {
-          setGeneratorError(`Gagal membuat soal: ${err.message}`);
-        } finally {
-          setIsGenerating(false);
         }
-      };
+      }, [activeView, activePackage, activeVariationLabel, currentIdx, answers, unsureFlags, quizStartTime]);
 
       const handleFinalizeAndGradeExam = async () => {
+        if (!activePackage) return;
         setShowSubmitConfirm(false);
         setIsGrading(true);
-        setIsTimerRunning(false);
-        savedQuizSessionRef.current = null;
-        setSavedSessionTick((t) => t + 1);
 
-        const elapsedSec = Math.max(1, Math.floor((Date.now() - quizStartTime) / 1000));
-        const mins = Math.floor(elapsedSec / 60);
-        const secs = elapsedSec % 60;
-        setElapsedDurationText(`${mins} menit ${secs} detik`);
+        try {
+          const items = activePackage.questions.map((q, index) => {
+            const rawUser = answers[q.id] || '';
+            let isCorrect = false;
+            let userDisplay = rawUser.trim() || '(Tidak dijawab)';
+            let correctDisplay = q.correctAnswer;
 
-        const totalQuestions = activePackage.questions.length;
-        const gradedItems = [];
-        let totalPoints = 0;
-        let correctCount = 0;
+            if (q.type === 'pg') {
+              isCorrect = rawUser.trim().toUpperCase() === String(q.correctAnswer).trim().toUpperCase();
+              const chosenOpt = (q.options || []).find((o) => o.key === rawUser);
+              const rightOpt = (q.options || []).find((o) => o.key === q.correctAnswer);
+              if (chosenOpt) userDisplay = `${chosenOpt.key}. ${chosenOpt.text}`;
+              if (rightOpt) correctDisplay = `${rightOpt.key}. ${rightOpt.text}`;
+            } else {
+              isCorrect = isEquivalentEssayAnswer(rawUser, q.correctAnswer);
+            }
 
-        for (let idx = 0; idx < totalQuestions; idx++) {
-          const q = activePackage.questions[idx];
-          const userAnsRaw = (answers[q.id] || '').trim();
-
-          if (q.type === 'pg') {
-            const isCorrect = userAnsRaw.toUpperCase() === String(q.correctAnswer).trim().toUpperCase();
-            const score = isCorrect ? 100 : 0;
-            if (isCorrect) correctCount += 1;
-            totalPoints += score;
-
-            const userOptObj = (q.options || []).find((o) => o.key === userAnsRaw);
-            const corrOptObj = (q.options || []).find((o) => o.key === q.correctAnswer);
-
-            gradedItems.push({
+            return {
               id: q.id,
-              number: idx + 1,
+              number: index + 1,
               question: q.question,
               isCorrect,
-              score,
-              userAnswerDisplay: userAnsRaw
-                ? `${userAnsRaw}. ${userOptObj ? userOptObj.text : ''}`
-                : '(Belum dijawab)',
-              correctAnswerDisplay: `${q.correctAnswer}. ${corrOptObj ? corrOptObj.text : ''}`,
-              explanation: q.explanation || '',
-              trapWarning: q.trapWarning || '',
-              aiFeedback: ''
-            });
-          } else {
-            const expected = String(q.correctAnswer || q.sampleAnswer || '').trim();
-            if (!userAnsRaw) {
-              gradedItems.push({
-                id: q.id,
-                number: idx + 1,
-                question: q.question,
-                isCorrect: false,
-                score: 0,
-                userAnswerDisplay: '(Belum dijawab)',
-                correctAnswerDisplay: expected,
-                explanation: q.explanation || '',
-                trapWarning: q.trapWarning || '',
-                aiFeedback: 'Belum diisi, yuk pelajari kunci & pembahasannya!'
-              });
-            } else if (isEquivalentEssayAnswer(userAnsRaw, expected)) {
-              correctCount += 1;
-              totalPoints += 100;
-              gradedItems.push({
-                id: q.id,
-                number: idx + 1,
-                question: q.question,
-                isCorrect: true,
-                score: 100,
-                userAnswerDisplay: userAnsRaw,
-                correctAnswerDisplay: expected,
-                explanation: q.explanation || '',
-                trapWarning: q.trapWarning || '',
-                aiFeedback: 'Hebat! Jawabanmu tepat sekali!'
-              });
-            } else if (geminiApiKey) {
-              try {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 4000);
-                const res = await fetch(
-                  `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`,
-                  {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    signal: controller.signal,
-                    body: JSON.stringify({
-                      contents: [
-                        {
-                          parts: [
-                            {
-                              text: `Nilai jawaban esai anak SD (skala 0-100). Angka dan kata bilangan bernilai sama (misal "6" dan "enam" = 100). Pemisah koma atau kata "dan" bernilai sama (misal "Hati, Bintang" dan "Hati dan Bintang" = 100).
-Soal: ${q.question}
-Kunci: ${expected}
-Jawaban Anak: ${userAnsRaw}
-Balas HANYA JSON: {"score": number, "feedback": "kalimat singkat ramah anak"}`
-                            }
-                          ]
-                        }
-                      ],
-                      generationConfig: {
-                        responseMimeType: 'application/json',
-                        thinkingConfig: { thinkingBudget: 0 }
-                      }
-                    })
-                  }
-                );
-                clearTimeout(timeoutId);
-                if (!res.ok) throw new Error('AI timeout');
-                const aiData = await res.json();
-                const rawTxt = aiData?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-                const parsedAi = JSON.parse(rawTxt.replace(/```json|```/g, '').trim());
-                const score = Math.min(100, Math.max(0, Number(parsedAi.score) || 0));
-                const isCorrect = score >= 70;
-                if (isCorrect) correctCount += 1;
-                totalPoints += score;
-                gradedItems.push({
-                  id: q.id,
-                  number: idx + 1,
-                  question: q.question,
-                  isCorrect,
-                  score,
-                  userAnswerDisplay: userAnsRaw,
-                  correctAnswerDisplay: expected,
-                  explanation: q.explanation || '',
-                  trapWarning: q.trapWarning || '',
-                  aiFeedback: parsedAi.feedback || (isCorrect ? 'Bagus sekali!' : 'Yuk periksa lagi pembahasannya!')
-                });
-              } catch (err) {
-                gradedItems.push({
-                  id: q.id,
-                  number: idx + 1,
-                  question: q.question,
-                  isCorrect: false,
-                  score: 0,
-                  userAnswerDisplay: userAnsRaw,
-                  correctAnswerDisplay: expected,
-                  explanation: q.explanation || '',
-                  trapWarning: q.trapWarning || '',
-                  aiFeedback: 'Belum tepat, yuk baca pembahasan langkah demi langkah di bawah!'
-                });
-              }
+              score: isCorrect ? 100 : 0,
+              userAnswerDisplay: userDisplay,
+              correctAnswerDisplay: correctDisplay,
+              aiFeedback: '',
+              explanation: q.explanation || 'Perhatikan kembali konsep pada materi ini.',
+              trapWarning: q.trapWarning || ''
+            };
+          });
+
+          const totalQuestions = items.length;
+          const correctCount = items.filter((it) => it.isCorrect).length;
+          const finalScore = totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 0;
+          const earnedStars = correctCount * 10;
+
+          const newXp = xpStars + earnedStars;
+          setXpStars(newXp);
+          try {
+            localStorage.setItem('jk_xp', String(newXp));
+          } catch (e) {}
+
+          setPackages((prev) =>
+            prev.map((p) => {
+              if (p.id !== activePackage.id) return p;
+              const prevBest = p.bestScore !== null && p.bestScore !== undefined ? p.bestScore : 0;
+              return { ...p, bestScore: Math.max(prevBest, finalScore) };
+            })
+          );
+
+          savedQuizSessionRef.current = null;
+          setGradingResults({
+            finalScore,
+            correctCount,
+            totalQuestions,
+            earnedStars,
+            items
+          });
+          navigateToView('results');
+        } finally {
+          setIsGrading(false);
+        }
+      };
+
+      const filteredPackages = packages.filter(
+        (p) => Number(p.grade) === Number(selectedGrade) && Number(p.semester) === Number(selectedSemester)
+      );
+      const currentQuestion =
+        activeView === 'quiz' && activePackage ? activePackage.questions[currentIdx] || null : null;
+      const answeredCount =
+        activeView === 'quiz' && activePackage
+          ? activePackage.questions.filter((q) => Boolean(answers[q.id] && answers[q.id].trim())).length
+          : 0;
+      const unsureCount =
+        activeView === 'quiz' && activePackage
+          ? activePackage.questions.filter((q) => Boolean(unsureFlags[q.id])).length
+          : 0;
+
+      const elapsedSeconds = quizStartTime ? Math.max(1, Math.round((Date.now() - quizStartTime) / 1000)) : 0;
+      const elapsedMinutes = Math.floor(elapsedSeconds / 60);
+      const elapsedRemSec = elapsedSeconds % 60;
+      const elapsedDurationText =
+        elapsedMinutes > 0 ? `${elapsedMinutes} mnt ${elapsedRemSec} dtk` : `${elapsedRemSec} detik`;
+
+      useEffect(() => {
+        try {
+          window.history.replaceState({ view: 'library' }, '');
+        } catch (e) {}
+      }, []);
+
+      // Deteksi parameter URL ?admin=1 dan shortcut keyboard Ctrl+Shift+A
+      useEffect(() => {
+        try {
+          const params = new URLSearchParams(window.location.search);
+          if (params.get('admin') === '1') {
+            setShowAdminLoginModal(true);
+            window.history.replaceState({ view: 'library' }, '', window.location.pathname);
+          }
+        } catch (e) {}
+
+        const handleSecretAdminKey = (e) => {
+          if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key && e.key.toLowerCase() === 'a') {
+            e.preventDefault();
+            if (firebaseAuth && firebaseAuth.currentUser) {
+              setShowSettingsModal(true);
             } else {
-              gradedItems.push({
-                id: q.id,
-                number: idx + 1,
-                question: q.question,
-                isCorrect: false,
-                score: 0,
-                userAnswerDisplay: userAnsRaw,
-                correctAnswerDisplay: expected,
-                explanation: q.explanation || '',
-                trapWarning: q.trapWarning || '',
-                aiFeedback: 'Belum tepat, yuk baca pembahasan langkah demi langkah di bawah!'
-              });
+              setAdminEmailInput('');
+              setLoginPasswordInput('');
+              setLoginErrorMsg('');
+              setShowAdminLoginModal(true);
             }
           }
+        };
+
+        window.addEventListener('keydown', handleSecretAdminKey);
+        return () => window.removeEventListener('keydown', handleSecretAdminKey);
+      }, []);
+
+      const handleBrandLogoClick = () => {
+        setActiveHeaderNav('');
+        navigateToView('library');
+
+        logoTapCountRef.current += 1;
+        if (logoTapTimerRef.current) clearTimeout(logoTapTimerRef.current);
+        if (logoTapCountRef.current >= 5) {
+          logoTapCountRef.current = 0;
+          handleOpenAdminButton();
+          return;
         }
-
-        const finalScore = totalQuestions > 0 ? Math.round(totalPoints / totalQuestions) : 0;
-        const earnedStars = Math.max(10, Math.round(finalScore / 2));
-        setXpStars((prev) => prev + earnedStars);
-
-        setPackages((prev) =>
-          prev.map((p) => {
-            if (p.id !== activePackage.id) return p;
-            const prevBest = p.bestScore !== null && p.bestScore !== undefined ? p.bestScore : 0;
-            const newBest = Math.max(prevBest, finalScore);
-            return { ...p, bestScore: newBest };
-          })
-        );
-
-        setGradingResults({
-          finalScore,
-          correctCount,
-          totalQuestions,
-          earnedStars,
-          items: gradedItems
-        });
-        setIsGrading(false);
-        navigateToView('results');
+        logoTapTimerRef.current = setTimeout(() => {
+          logoTapCountRef.current = 0;
+        }, 1800);
       };
+
+      const startBrandLogoLongPress = () => {
+        if (logoLongPressTimerRef.current) clearTimeout(logoLongPressTimerRef.current);
+        logoLongPressTimerRef.current = setTimeout(() => {
+          logoTapCountRef.current = 0;
+          handleOpenAdminButton();
+        }, 2000);
+      };
+
+      const cancelBrandLogoLongPress = () => {
+        if (logoLongPressTimerRef.current) {
+          clearTimeout(logoLongPressTimerRef.current);
+          logoLongPressTimerRef.current = null;
+        }
+      };
+
+      useEffect(() => {
+        const handlePopState = () => {
+          if (showSubmitConfirm) { setShowSubmitConfirm(false); return; }
+          if (showSettingsModal) { setShowSettingsModal(false); return; }
+          if (showAdminLoginModal) { setShowAdminLoginModal(false); return; }
+          if (showUploadModal) { setShowUploadModal(false); return; }
+          if (packageChoiceModal) { setPackageChoiceModal(false); return; }
+          if (packageToDelete) { setPackageToDelete(null); return; }
+          if (infoModalType) { setInfoModalType(null); return; }
+          if (activeView !== 'library') {
+            setActiveView('library');
+            setGradingResults(null);
+            setActivePackage(null);
+          }
+        };
+        window.addEventListener('popstate', handlePopState);
+        return () => window.removeEventListener('popstate', handlePopState);
+      }, [
+        activeView,
+        showSubmitConfirm,
+        showSettingsModal,
+        showAdminLoginModal,
+        showUploadModal,
+        packageChoiceModal,
+        packageToDelete,
+        infoModalType
+      ]);
 
       return (
         <div className="min-h-screen flex flex-col justify-between">
           <div>
-            {/* TOAST NOTIFICATION */}
-            {toastMessage && (
-              <div className="fixed bottom-5 right-5 z-50 px-4 py-3 rounded-2xl bg-slate-900/95 text-white text-xs sm:text-sm font-bold shadow-2xl border border-white/15">
-                {toastMessage.msg}
-              </div>
-            )}
-
             {/* HEADER ATAS (100% SESUAI GAMBAR REFERENSI - FONT CHEWY REGULAR) */}
             <header className="sticky top-0 z-30 bg-[#171c3a] border-b border-white/10 shadow-lg font-brand">
               <div className="max-w-7xl mx-auto px-4 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-4">
-                {/* Sisi Kiri: Lingkaran Merah Topi Toga + Juarakelas */}
+                {/* Sisi Kiri: Lingkaran Merah Topi Toga + Juarakelas (Ketuk 5x / Tahan 2 Detik untuk Admin) */}
                 <button
                   type="button"
-                  onClick={() => {
-                    setActiveHeaderNav('');
-                    navigateToView('library');
-                  }}
-                  className="flex items-center gap-3.5 text-left group"
+                  onClick={handleBrandLogoClick}
+                  onMouseDown={startBrandLogoLongPress}
+                  onMouseUp={cancelBrandLogoLongPress}
+                  onMouseLeave={cancelBrandLogoLongPress}
+                  onTouchStart={startBrandLogoLongPress}
+                  onTouchEnd={cancelBrandLogoLongPress}
+                  onTouchCancel={cancelBrandLogoLongPress}
+                  className="flex items-center gap-3.5 text-left group select-none"
                 >
                   <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-[#ef3340] flex items-center justify-center shadow-md shrink-0 group-hover:scale-105 transition-transform">
                     <svg
@@ -1457,37 +1280,8 @@ Balas HANYA JSON: {"score": number, "feedback": "kalimat singkat ramah anak"}`
                   </div>
                 </button>
 
-                {/* Sisi Kanan: 4 Tombol Kapsul Putih dengan Outline Hitam -> Kuning Saat Diklik */}
+                {/* Sisi Kanan: Tombol Kapsul Putih dengan Outline Hitam -> Kuning Saat Diklik (Admin Tersembunyi Hingga Login) */}
                 <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
-                  {isAdminUnlocked && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handleManualSyncAllToCloud}
-                        className="font-brand font-normal px-4 py-1.5 rounded-full bg-white hover:bg-amber-100 active:bg-[#facc15] text-slate-900 border-2 border-slate-950 text-sm sm:text-base transition-all shadow-sm active:scale-95"
-                        title={cloudSyncErrorDetail || 'Sinkronkan ke Cloud'}
-                      >
-                        {cloudSyncStatus === 'synced' ? '☁️ synced' : '☁️ sync'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setGenGrade(selectedGrade);
-                          setGenSemester(selectedSemester);
-                          setGeneratorError('');
-                          openModalWithHistory(setShowUploadModal);
-                        }}
-                        className={`font-brand font-normal px-4 py-1.5 rounded-full border-2 border-slate-950 text-sm sm:text-base transition-all shadow-sm active:bg-[#facc15] active:scale-95 ${
-                          showUploadModal
-                            ? 'bg-[#facc15] text-slate-950'
-                            : 'bg-white hover:bg-amber-100 text-slate-950'
-                        }`}
-                      >
-                        + upload pdf
-                      </button>
-                    </>
-                  )}
-
                   <button
                     type="button"
                     onClick={() => {
@@ -1533,23 +1327,44 @@ Balas HANYA JSON: {"score": number, "feedback": "kalimat singkat ramah anak"}`
                     contact us
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveHeaderNav('admin');
-                      handleOpenAdminButton();
-                    }}
-                    className={`font-brand font-normal px-4 sm:px-5 py-1.5 rounded-full border-2 border-slate-950 text-sm sm:text-base transition-all shadow-sm active:bg-[#facc15] active:scale-95 ${
-                      isAdminUnlocked ||
-                      activeHeaderNav === 'admin' ||
-                      showAdminLoginModal ||
-                      showSettingsModal
-                        ? 'bg-[#facc15] text-slate-950'
-                        : 'bg-white hover:bg-amber-100 text-slate-950'
-                    }`}
-                  >
-                    admin
-                  </button>
+                  {isAdminUnlocked && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleManualSyncAllToCloud}
+                        className="font-brand font-normal px-4 py-1.5 rounded-full bg-white hover:bg-amber-100 active:bg-[#facc15] text-slate-900 border-2 border-slate-950 text-sm sm:text-base transition-all shadow-sm active:scale-95"
+                        title={cloudSyncErrorDetail || 'Sinkronkan ke Cloud'}
+                      >
+                        {cloudSyncStatus === 'synced' ? '☁️ synced' : '☁️ sync'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGenGrade(selectedGrade);
+                          setGenSemester(selectedSemester);
+                          setGeneratorError('');
+                          openModalWithHistory(setShowUploadModal);
+                        }}
+                        className={`font-brand font-normal px-4 py-1.5 rounded-full border-2 border-slate-950 text-sm sm:text-base transition-all shadow-sm active:bg-[#facc15] active:scale-95 ${
+                          showUploadModal
+                            ? 'bg-[#facc15] text-slate-950'
+                            : 'bg-white hover:bg-amber-100 text-slate-950'
+                        }`}
+                      >
+                        + upload pdf
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveHeaderNav('admin');
+                          handleOpenAdminButton();
+                        }}
+                        className="font-brand font-normal px-4 sm:px-5 py-1.5 rounded-full border-2 border-slate-950 text-sm sm:text-base bg-[#facc15] text-slate-950 transition-all shadow-sm active:scale-95"
+                      >
+                        ⚙️ admin
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             </header>
