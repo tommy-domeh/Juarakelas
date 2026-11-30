@@ -1259,8 +1259,8 @@ Kembalikan HANYA JSON array objek soal dengan struktur persis sama.`;
           <div>
             {/* STICKY HEADER TRANSPARAN 70% */}
             <header className="sticky top-0 z-30 bg-[#171c3a]/70 backdrop-blur-md border-b border-white/10 shadow-lg">
-              <div className="max-w-5xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
-                {/* Sisi Kiri: Lingkaran Merah Topi Toga + Juarakelas (Chewy Regular) */}
+              <div className="max-w-5xl mx-auto px-4 sm:px-6 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3">
+                {/* Sisi Kiri / Baris Atas HP: Lingkaran Merah Topi Toga + Juarakelas (Chewy Regular) */}
                 <button
                   type="button"
                   onClick={handleBrandLogoClick}
@@ -1290,9 +1290,9 @@ Kembalikan HANYA JSON array objek soal dengan struktur persis sama.`;
                   </div>
                 </button>
 
-                {/* Sisi Kanan: Tombol Kapsul Chewy (Hilang saat di-scroll ke bawah) */}
+                {/* Sisi Kanan / Baris Bawah di HP: Tombol Kapsul Chewy (Hilang saat di-scroll ke bawah) */}
                 {!isScrolled && (
-                  <nav className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 transition-all">
+                  <nav className="flex flex-wrap items-center justify-start sm:justify-end gap-1.5 sm:gap-2 pt-0.5 sm:pt-0 transition-all">
                     <button
                       type="button"
                       onClick={() => {
