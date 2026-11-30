@@ -579,6 +579,7 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
       const [copiedRulesNotice, setCopiedRulesNotice] = useState(false);
       const [activeHeaderNav, setActiveHeaderNav] = useState('');
       const [infoModalType, setInfoModalType] = useState(null);
+      const [isScrolled, setIsScrolled] = useState(false);
 
       // Jalan pintas rahasia Admin (5x ketuk logo / tahan 2 detik / ?admin=1 / Ctrl+Shift+A)
       const logoTapCountRef = useRef(0);
@@ -633,55 +634,56 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
       const [isGrading, setIsGrading] = useState(false);
       const [gradingResults, setGradingResults] = useState(null);
       const savedQuizSessionRef = useRef(null);
+      const [savedSessionTick, setSavedSessionTick] = useState(0);
+      const [quizTimeLimitMinutes, setQuizTimeLimitMinutes] = useState(15);
+      const [quizSecondsLeft, setQuizSecondsLeft] = useState(null);
 
-      const FIRESTORE_RECOMMENDED_RULES = `rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /${FIRESTORE_COLLECTION}/{docId} {
-      allow read: if true;
-      allow write: if request.auth != null;
-    }
-  }
-}`;
+      const FIRESTORE_RECOMMENDED_RULES = [
+        "rules_version = '2';",
+        "service cloud.firestore {",
+        "  match /databases/{database}/documents {",
+        "    match /juarakelas_packages/{docId} {",
+        "      allow read: if true;",
+        "      allow write: if request.auth != null;",
+        "    }",
+        "  }",
+        "}"
+      ].join('\n');
 
-      const openModalWithHistory = (setter) => {
-        setter(true);
+      // Deteksi scroll untuk menyembunyikan tombol menu atas & menyisakan logo transparan 70%
+      useEffect(() => {
+        const handleWindowScroll = () => {
+          setIsScrolled(window.scrollY > 36);
+        };
+        window.addEventListener('scroll', handleWindowScroll, { passive: true });
+        return () => window.removeEventListener('scroll', handleWindowScroll);
+      }, []);
+
+      // Simpan XP & paket soal ke localStorage
+      useEffect(() => {
         try {
-          window.history.pushState({ modal: true }, '');
+          localStorage.setItem('jk_xp', String(xpStars));
         } catch (e) {}
-      };
+      }, [xpStars]);
 
-      const navigateToView = (targetView) => {
-        setActiveView(targetView);
-        if (targetView === 'library') {
-          setGradingResults(null);
-          setActivePackage(null);
-        }
-        try {
-          window.history.pushState({ view: targetView }, '');
-        } catch (e) {}
-      };
-
-      // Simpan daftar paket & bestScore ke localStorage
       useEffect(() => {
         try {
           localStorage.setItem('jk_packages_v2', JSON.stringify(packages));
         } catch (e) {}
       }, [packages]);
 
-      // Pantau status Firebase Auth
+      // Pantau status login Firebase Auth
       useEffect(() => {
         if (!firebaseAuth) return;
         const unsubscribe = firebaseAuth.onAuthStateChanged((user) => {
           if (user) {
-            const userEmail = (user.email || '').toLowerCase();
+            const email = (user.email || '').toLowerCase();
             if (
               ADMIN_ALLOWED_EMAILS.length > 0 &&
-              !ADMIN_ALLOWED_EMAILS.map((e) => e.toLowerCase()).includes(userEmail)
+              !ADMIN_ALLOWED_EMAILS.map((e) => e.toLowerCase()).includes(email)
             ) {
-              firebaseAuth.signOut();
+              firebaseAuth.signOut().catch(() => {});
               setAdminUser(null);
-              setLoginErrorMsg('Email ini tidak terdaftar sebagai Admin.');
               return;
             }
             setAdminUser(user);
@@ -692,76 +694,162 @@ service cloud.firestore {
         return () => unsubscribe();
       }, []);
 
-      // Sinkronisasi Real-time dari Cloud Firestore
+      // Sinkronisasi realtime paket soal dari Firestore Cloud
       useEffect(() => {
         if (!firestoreDb) return;
-        const unsubscribe = firestoreDb
-          .collection(FIRESTORE_COLLECTION)
-          .onSnapshot(
-            (snapshot) => {
-              const cloudDocs = [];
-              snapshot.forEach((doc) => {
-                const data = doc.data();
-                if (data && Array.isArray(data.questions) && data.questions.length > 0) {
-                  cloudDocs.push(data);
+        setCloudSyncStatus('syncing');
+        const unsubscribe = firestoreDb.collection(FIRESTORE_COLLECTION).onSnapshot(
+          (snapshot) => {
+            const cloudDocs = [];
+            snapshot.forEach((doc) => {
+              const data = doc.data();
+              if (data && Array.isArray(data.questions) && data.questions.length > 0) {
+                cloudDocs.push({ ...data, id: doc.id });
+              }
+            });
+            setPackages((prev) => {
+              const localScoreMap = new Map(prev.map((p) => [p.id, p.bestScore]));
+              const mergedMap = new Map();
+              mergedMap.set(DEFAULT_BUILTIN_PACKAGE.id, {
+                ...DEFAULT_BUILTIN_PACKAGE,
+                bestScore: localScoreMap.get(DEFAULT_BUILTIN_PACKAGE.id) ?? null
+              });
+              cloudDocs.forEach((docItem) => {
+                mergedMap.set(docItem.id, {
+                  ...docItem,
+                  bestScore: localScoreMap.get(docItem.id) ?? docItem.bestScore ?? null
+                });
+              });
+              prev.forEach((localItem) => {
+                if (!mergedMap.has(localItem.id)) {
+                  mergedMap.set(localItem.id, localItem);
                 }
               });
-              if (cloudDocs.length > 0) {
-                setPackages((prevLocal) => {
-                  const localScoreMap = {};
-                  prevLocal.forEach((p) => {
-                    if (p.bestScore !== null && p.bestScore !== undefined) {
-                      localScoreMap[p.id] = p.bestScore;
-                    }
-                  });
-                  const mergedMap = new Map();
-                  prevLocal.forEach((p) => mergedMap.set(p.id, p));
-                  cloudDocs.forEach((cp) => {
-                    const preservedScore =
-                      localScoreMap[cp.id] !== undefined ? localScoreMap[cp.id] : cp.bestScore ?? null;
-                    mergedMap.set(cp.id, { ...cp, bestScore: preservedScore });
-                  });
-                  return Array.from(mergedMap.values()).sort(
-                    (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
-                  );
-                });
-              }
-              setCloudSyncStatus('synced');
-              setCloudSyncErrorDetail('');
-            },
-            (err) => {
-              setCloudSyncStatus('error');
-              setCloudSyncErrorDetail(err?.message || 'Gagal membaca Firestore');
-            }
-          );
+              return Array.from(mergedMap.values()).sort(
+                (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
+              );
+            });
+            setCloudSyncStatus('synced');
+            setCloudSyncErrorDetail('');
+          },
+          (err) => {
+            setCloudSyncStatus('error');
+            setCloudSyncErrorDetail(err?.message || 'Gagal sinkronisasi Firestore');
+          }
+        );
         return () => unsubscribe();
       }, []);
+
+      // Jalan pintas rahasia Admin: ?admin=1 & Ctrl+Shift+A
+      useEffect(() => {
+        try {
+          const params = new URLSearchParams(window.location.search);
+          if (params.get('admin') === '1') {
+            if (isAdminUnlocked) {
+              setTempApiKeyInput(geminiApiKey);
+              setTempRememberKey(rememberApiKeyDevice);
+              setShowSettingsModal(true);
+            } else {
+              setLoginErrorMsg('');
+              setShowAdminLoginModal(true);
+            }
+          }
+        } catch (e) {}
+
+        const handleKeyShortcut = (e) => {
+          if (e.ctrlKey && e.shiftKey && (e.key === 'A' || e.key === 'a')) {
+            e.preventDefault();
+            if (firebaseAuth && firebaseAuth.currentUser) {
+              setShowSettingsModal(true);
+            } else {
+              setLoginErrorMsg('');
+              setShowAdminLoginModal(true);
+            }
+          }
+        };
+        window.addEventListener('keydown', handleKeyShortcut);
+        return () => window.removeEventListener('keydown', handleKeyShortcut);
+      }, [isAdminUnlocked, geminiApiKey, rememberApiKeyDevice]);
+
+      const triggerSecretAdminEntry = () => {
+        if (isAdminUnlocked) {
+          setTempApiKeyInput(geminiApiKey);
+          setTempRememberKey(rememberApiKeyDevice);
+          setShowSettingsModal(true);
+        } else {
+          setLoginErrorMsg('');
+          setShowAdminLoginModal(true);
+        }
+      };
+
+      const handleBrandLogoClick = () => {
+        logoTapCountRef.current += 1;
+        if (logoTapTimerRef.current) clearTimeout(logoTapTimerRef.current);
+        if (logoTapCountRef.current >= 5) {
+          logoTapCountRef.current = 0;
+          triggerSecretAdminEntry();
+          return;
+        }
+        logoTapTimerRef.current = setTimeout(() => {
+          logoTapCountRef.current = 0;
+        }, 1400);
+
+        if (activeView !== 'library') {
+          navigateToView('library');
+        } else {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+      };
+
+      const startBrandLogoLongPress = () => {
+        if (logoLongPressTimerRef.current) clearTimeout(logoLongPressTimerRef.current);
+        logoLongPressTimerRef.current = setTimeout(() => {
+          triggerSecretAdminEntry();
+        }, 2000);
+      };
+
+      const cancelBrandLogoLongPress = () => {
+        if (logoLongPressTimerRef.current) {
+          clearTimeout(logoLongPressTimerRef.current);
+          logoLongPressTimerRef.current = null;
+        }
+      };
+
+      const openModalWithHistory = (setter) => {
+        setter(true);
+      };
 
       const handleOpenAdminButton = () => {
         if (isAdminUnlocked) {
           setTempApiKeyInput(geminiApiKey);
           setTempRememberKey(rememberApiKeyDevice);
-          setShowApiKeyPlain(false);
-          openModalWithHistory(setShowSettingsModal);
+          setShowSettingsModal(true);
         } else {
-          setAdminEmailInput('');
-          setLoginPasswordInput('');
           setLoginErrorMsg('');
-          openModalWithHistory(setShowAdminLoginModal);
+          setShowAdminLoginModal(true);
         }
       };
 
       const handleGoogleAdminLogin = async () => {
         if (!firebaseAuth) {
-          setLoginErrorMsg('Firebase Auth belum tersedia di lingkungan ini.');
+          setLoginErrorMsg('Firebase Auth belum siap.');
           return;
         }
         setIsAuthenticatingAdmin(true);
         setLoginErrorMsg('');
         try {
           const provider = new firebase.auth.GoogleAuthProvider();
-          await firebaseAuth.signInWithPopup(provider);
-          setShowAdminLoginModal(false);
+          const result = await firebaseAuth.signInWithPopup(provider);
+          const email = (result?.user?.email || '').toLowerCase();
+          if (
+            ADMIN_ALLOWED_EMAILS.length > 0 &&
+            !ADMIN_ALLOWED_EMAILS.map((e) => e.toLowerCase()).includes(email)
+          ) {
+            await firebaseAuth.signOut();
+            setLoginErrorMsg('Akun Google ini tidak terdaftar sebagai Admin.');
+          } else {
+            setShowAdminLoginModal(false);
+          }
         } catch (err) {
           setLoginErrorMsg(err?.message || 'Gagal login dengan Google.');
         } finally {
@@ -772,18 +860,27 @@ service cloud.firestore {
       const handleSubmitAdminLogin = async (e) => {
         e.preventDefault();
         if (!firebaseAuth) {
-          setLoginErrorMsg('Firebase Auth belum tersedia di lingkungan ini.');
+          setLoginErrorMsg('Firebase Auth belum siap.');
           return;
         }
         setIsAuthenticatingAdmin(true);
         setLoginErrorMsg('');
         try {
-          await firebaseAuth.signInWithEmailAndPassword(
+          const result = await firebaseAuth.signInWithEmailAndPassword(
             adminEmailInput.trim(),
             loginPasswordInput
           );
-          setShowAdminLoginModal(false);
-          setLoginPasswordInput('');
+          const email = (result?.user?.email || '').toLowerCase();
+          if (
+            ADMIN_ALLOWED_EMAILS.length > 0 &&
+            !ADMIN_ALLOWED_EMAILS.map((e) => e.toLowerCase()).includes(email)
+          ) {
+            await firebaseAuth.signOut();
+            setLoginErrorMsg('Email ini tidak diizinkan mengakses Mode Admin.');
+          } else {
+            setLoginPasswordInput('');
+            setShowAdminLoginModal(false);
+          }
         } catch (err) {
           setLoginErrorMsg(err?.message || 'Email atau password Admin salah.');
         } finally {
@@ -791,65 +888,51 @@ service cloud.firestore {
         }
       };
 
-      const handleLockAdmin = async () => {
-        try {
-          if (firebaseAuth) await firebaseAuth.signOut();
-        } catch (e) {}
-        setAdminUser(null);
-        setShowSettingsModal(false);
-        setShowUploadModal(false);
-        setActiveHeaderNav('');
-      };
-
       const handleSaveSettings = (e) => {
         e.preventDefault();
-        const trimmed = tempApiKeyInput.trim();
-        setGeminiApiKey(trimmed);
+        const trimmedKey = tempApiKeyInput.trim();
+        setGeminiApiKey(trimmedKey);
         setRememberApiKeyDevice(tempRememberKey);
         try {
-          if (trimmed) {
-            sessionStorage.setItem('jk_gemini_key', trimmed);
-            if (tempRememberKey) {
-              localStorage.setItem('jk_gemini_key', trimmed);
-              localStorage.setItem('jk_remember_key', 'true');
-            } else {
-              localStorage.removeItem('jk_gemini_key');
-              localStorage.setItem('jk_remember_key', 'false');
-            }
+          sessionStorage.setItem('jk_gemini_key', trimmedKey);
+          localStorage.setItem('jk_remember_key', String(tempRememberKey));
+          if (tempRememberKey && trimmedKey) {
+            localStorage.setItem('jk_gemini_key', trimmedKey);
           } else {
-            sessionStorage.removeItem('jk_gemini_key');
             localStorage.removeItem('jk_gemini_key');
-            localStorage.setItem('jk_remember_key', 'false');
           }
         } catch (err) {}
         setShowSettingsModal(false);
       };
 
+      const handleLockAdmin = async () => {
+        try {
+          if (firebaseAuth) await firebaseAuth.signOut();
+        } catch (err) {}
+        setAdminUser(null);
+        setShowSettingsModal(false);
+        setActiveHeaderNav('');
+      };
+
       const handleCopyFirestoreRules = () => {
         try {
-          const ta = document.createElement('textarea');
-          ta.value = FIRESTORE_RECOMMENDED_RULES;
-          document.body.appendChild(ta);
-          ta.select();
+          const textarea = document.createElement('textarea');
+          textarea.value = FIRESTORE_RECOMMENDED_RULES;
+          document.body.appendChild(textarea);
+          textarea.select();
           document.execCommand('copy');
-          document.body.removeChild(ta);
+          document.body.removeChild(textarea);
           setCopiedRulesNotice(true);
           setTimeout(() => setCopiedRulesNotice(false), 2500);
         } catch (e) {}
       };
 
       const handleManualSyncAllToCloud = async () => {
-        if (!isAdminUnlocked) return;
         setCloudSyncStatus('syncing');
-        let hasErr = false;
         for (const pkg of packages) {
-          const res = await savePackageToCloud(pkg);
-          if (!res.ok) {
-            hasErr = true;
-            setCloudSyncErrorDetail(res.reason || 'Sync gagal');
-          }
+          await savePackageToCloud(pkg);
         }
-        setCloudSyncStatus(hasErr ? 'error' : 'synced');
+        setCloudSyncStatus('synced');
       };
 
       const handlePdfFileUpload = async (e) => {
@@ -858,12 +941,10 @@ service cloud.firestore {
         setIsExtractingPdf(true);
         setGeneratorError('');
         try {
-          const res = await extractTextFromPdfFile(file);
+          const { text, numPages } = await extractTextFromPdfFile(file);
           setUploadedPdfName(file.name);
-          setUploadedPdfPages(res.numPages);
-          if (res.text) {
-            setKisiKisiText(res.text);
-          }
+          setUploadedPdfPages(numPages);
+          setKisiKisiText(text);
         } catch (err) {
           setGeneratorError(err?.message || 'Gagal membaca file PDF.');
         } finally {
@@ -874,131 +955,91 @@ service cloud.firestore {
       const handleGeneratePackageFromKisi = async (e) => {
         e.preventDefault();
         if (!geminiApiKey) {
-          setGeneratorError('Masukkan Gemini API Key terlebih dahulu di Pengaturan Admin (⚙️ admin).');
-          return;
-        }
-        if (!kisiKisiText.trim()) {
-          setGeneratorError('Isi atau unggah teks kisi-kisi terlebih dahulu.');
+          setGeneratorError('Masukkan Gemini API Key terlebih dahulu di menu Pengaturan Admin.');
           return;
         }
         const pgNum = Math.min(30, Math.max(0, Number(genPgCount) || 0));
         const essayNum = Math.min(20, Math.max(0, Number(genEssayCount) || 0));
         if (pgNum + essayNum === 0) {
-          setGeneratorError('Jumlah soal PG + Esai minimal 1 soal.');
+          setGeneratorError('Minimal harus ada 1 soal Pilihan Ganda atau Esai.');
           return;
         }
 
         setIsGenerating(true);
         setGeneratorError('');
         try {
-          const systemPrompt = `Kamu adalah guru SD profesional yang menyusun soal latihan interaktif untuk anak Kelas ${genGrade} SD Semester ${genSemester} mata pelajaran ${genSubject}.
-ATURAN WAJIB:
-1. Buat tepat ${pgNum} soal Pilihan Ganda (type: "pg", opsi A, B, C, D) dan ${essayNum} soal Esai Singkat (type: "essay").
-2. Soal esai HARUS gampang diketik anak di HP/iPad (jawaban singkat 1-4 kata atau angka). JANGAN menyuruh menggambar bentuk bersusun, porogapit, garis bilangan, atau tabel rumit.
-3. Jika jawaban esai terdiri dari beberapa unsur/pola berurutan, tuliskan kunci jawaban (correctAnswer) dengan pemisah koma ringkas, contoh: "Hati, Bintang" (jangan memakai kata penghubung panjang atau tanda titik di akhir).
-4. Sertakan visualEmoji (1-3 emoji relevan), visualCaption, explanation (pembahasan langkah demi langkah ramah anak), dan trapWarning (peringatan jebakan soal).
-5. Balas HANYA JSON valid berbentuk array of objects dengan properti: id, type, unit, visualEmoji, visualCaption, question, options (array {key, text} untuk pg, atau [] untuk essay), correctAnswer, sampleAnswer, explanation, trapWarning.`;
+          const prompt = `Kamu adalah guru SD profesional di Indonesia. Buatlah paket soal latihan untuk Kelas ${genGrade} SD Semester ${genSemester}, Mata Pelajaran: ${genSubject}, Judul: ${genTitle}.
+Jumlah soal: ${pgNum} Pilihan Ganda (type: "pg", 4 opsi A, B, C, D) dan ${essayNum} Esai singkat (type: "essay").
+ATURAN PENTING SOAL ESAI:
+1. Jangan membuat soal yang menyuruh anak menggambar tabel, garis bilangan, atau cara bersusun/porogapit. Semua jawaban esai harus bisa diketik singkat di HP/iPad.
+2. Untuk jawaban berurutan/pola, tuliskan correctAnswer dalam format koma ringkas (contoh: "Hati, Bintang").
+3. Sertakan visualEmoji, visualCaption, explanation (langkah demi langkah ramah anak), dan trapWarning untuk setiap soal.
 
-          const payload = {
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: `${systemPrompt}\n\nKISI-KISI:\n${kisiKisiText.slice(0, 14000)}`
-                  }
-                ]
-              }
-            ],
-            generationConfig: {
-              temperature: 0.5,
-              responseMimeType: 'application/json'
-            }
-          };
+Berdasarkan Kisi-Kisi berikut:
+${kisiKisiText.slice(0, 12000)}
 
-          const result = await fetchGeminiWithRetry(geminiApiKey, payload);
-          const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-          const cleanedJson = rawText.replace(/```json|```/gi, '').trim();
-          const parsedQuestions = JSON.parse(cleanedJson);
+Kembalikan HANYA JSON valid berbentuk array objek soal:
+[{"id":"q1","type":"pg","unit":"Bab 1","visualEmoji":"📚✨","visualCaption":"...","question":"...","options":[{"key":"A","text":"..."},{"key":"B","text":"..."},{"key":"C","text":"..."},{"key":"D","text":"..."}],"correctAnswer":"A","explanation":"...","trapWarning":"..."}]`;
 
+          const data = await fetchGeminiWithRetry(geminiApiKey, {
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { responseMimeType: 'application/json' }
+          });
+
+          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+          const parsedQuestions = JSON.parse(rawText);
           if (!Array.isArray(parsedQuestions) || parsedQuestions.length === 0) {
             throw new Error('AI tidak mengembalikan daftar soal yang valid.');
           }
 
           const newPkg = sanitizePackagePayload({
-            id: `pkg_${Date.now()}`,
+            id: `pkg_kls${genGrade}_sem${genSemester}_${Date.now()}`,
             isBuiltin: false,
             grade: genGrade,
             semester: genSemester,
             subject: genSubject.trim(),
             title: genTitle.trim(),
-            sourcePdfName: uploadedPdfName || 'Input Teks Kisi-Kisi',
+            sourcePdfName: uploadedPdfName || 'Input Manual',
             createdAt: Date.now(),
             bestScore: null,
             questions: parsedQuestions
           });
 
-          if (!newPkg) {
-            throw new Error('Gagal memvalidasi struktur soal yang dihasilkan.');
-          }
-
           setPackages((prev) => [newPkg, ...prev]);
+          await savePackageToCloud(newPkg);
           setSelectedGrade(genGrade);
           setSelectedSemester(genSemester);
-          await savePackageToCloud(newPkg);
           setShowUploadModal(false);
         } catch (err) {
-          setGeneratorError(err?.message || 'Terjadi kesalahan saat membuat soal.');
+          setGeneratorError(err?.message || 'Gagal membuat soal dengan AI.');
         } finally {
           setIsGenerating(false);
         }
       };
 
-      const handleGenerateVariationInsidePackage = async (pkg) => {
-        if (!geminiApiKey) {
-          setPackageChoiceModal(null);
-          openModalWithHistory(setShowSettingsModal);
-          return;
-        }
+      const handleGenerateVariationForPackage = async (pkg) => {
+        if (!geminiApiKey) return;
         setIsGeneratingVariation(true);
         try {
-          const pgCount = pkg.questions.filter((q) => q.type === 'pg').length;
-          const essayCount = pkg.questions.filter((q) => q.type === 'essay').length;
-          const summaryTopics = pkg.questions
-            .map((q, i) => `${i + 1}. [${q.type.toUpperCase()}] (${q.unit}) ${q.question}`)
-            .join('\n');
+          const prompt = `Buatlah ${pkg.questions.length} soal variasi BARU (angka, cerita, dan nama tokoh berbeda) tetapi menguji kompetensi yang sama persis dengan soal berikut untuk Kelas ${pkg.grade} SD Mapel ${pkg.subject}.
+Aturan Esai: jawaban singkat mudah diketik di HP/iPad, kunci berpola dipisah koma (contoh: "Hati, Bintang").
+Soal Referensi:
+${JSON.stringify(pkg.questions.map((q) => ({ type: q.type, unit: q.unit, question: q.question })))}
+Kembalikan HANYA JSON array objek soal dengan struktur persis sama.`;
 
-          const prompt = `Buat variasi soal BARU yang setara tingkat kesulitannya untuk Kelas ${pkg.grade} SD (${pkg.subject}) berdasarkan daftar soal berikut (${pgCount} PG dan ${essayCount} Esai). Ganti angka, nama tokoh, atau cerita, tetapi pertahankan konsep yang sama.
-ATURAN KUNCI JAWABAN ESAI: Jawaban singkat mudah diketik anak; jika berpola/majemuk pisahkan dengan koma ringkas (contoh: "Hati, Bintang").
-Balas HANYA JSON array of objects (id, type, unit, visualEmoji, visualCaption, question, options, correctAnswer, sampleAnswer, explanation, trapWarning).
-
-SOAL ACUAN:
-${summaryTopics}`;
-
-          const result = await fetchGeminiWithRetry(geminiApiKey, {
-            contents: [{ role: 'user', parts: [{ text: prompt }] }],
-            generationConfig: {
-              temperature: 0.65,
-              responseMimeType: 'application/json'
-            }
+          const data = await fetchGeminiWithRetry(geminiApiKey, {
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { responseMimeType: 'application/json' }
           });
-
-          const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-          const parsedVar = JSON.parse(rawText.replace(/```json|```/gi, '').trim());
+          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+          const parsedVar = JSON.parse(rawText);
           if (Array.isArray(parsedVar) && parsedVar.length > 0) {
-            const updatedPkg = {
-              ...pkg,
-              variationQuestions: parsedVar.map((q, idx) => ({
-                ...q,
-                id: q.id || `var_q_${idx + 1}`
-              }))
-            };
+            const updatedPkg = { ...pkg, variationQuestions: parsedVar };
             setPackages((prev) => prev.map((p) => (p.id === pkg.id ? updatedPkg : p)));
-            setPackageChoiceModal(updatedPkg);
             await savePackageToCloud(updatedPkg);
+            startQuizWithQuestions(updatedPkg, parsedVar, 'Versi Soal Baru', true);
           }
-        } catch (err) {
-          // Abaikan error halus jika gagal
+        } catch (e) {
         } finally {
           setIsGeneratingVariation(false);
         }
@@ -1012,41 +1053,8 @@ ${summaryTopics}`;
         await deletePackageFromCloud(targetId);
       };
 
-      const startQuizWithQuestions = (pkg, questionList, variationLabel = '', resetProgress = true) => {
-        const clonedPkg = { ...pkg, questions: questionList };
-        setActivePackage(clonedPkg);
-        setActiveVariationLabel(variationLabel);
-        if (resetProgress) {
-          setCurrentIdx(0);
-          setAnswers({});
-          setUnsureFlags({});
-          setQuizStartTime(Date.now());
-        }
-        setGradingResults(null);
-        setPackageChoiceModal(null);
-        navigateToView('quiz');
-      };
-
-      const handleClickMulaiLatihan = (pkg) => {
-        setPackageChoiceModal(pkg);
-      };
-
-      const handleResumeSavedSession = () => {
-        const saved = savedQuizSessionRef.current;
-        if (!saved || !packageChoiceModal) return;
-        setActivePackage(saved.pkg);
-        setActiveVariationLabel(saved.variationLabel || '');
-        setCurrentIdx(saved.currentIdx || 0);
-        setAnswers(saved.answers || {});
-        setUnsureFlags(saved.unsureFlags || {});
-        setQuizStartTime(saved.quizStartTime || Date.now());
-        setPackageChoiceModal(null);
-        navigateToView('quiz');
-      };
-
-      // Simpan sesi sementara saat berpindah jawaban di quiz
-      useEffect(() => {
-        if (activeView === 'quiz' && activePackage) {
+      const navigateToView = (targetView) => {
+        if (activeView === 'quiz' && targetView === 'library' && activePackage) {
           savedQuizSessionRef.current = {
             pkgId: activePackage.id,
             pkg: activePackage,
@@ -1055,67 +1063,87 @@ ${summaryTopics}`;
             answers,
             unsureFlags,
             quizStartTime,
+            quizTimeLimitMinutes,
+            quizSecondsLeft,
             savedAt: Date.now()
           };
+          setSavedSessionTick((t) => t + 1);
         }
-      }, [activeView, activePackage, activeVariationLabel, currentIdx, answers, unsureFlags, quizStartTime]);
-
+        setActiveView(targetView);
+        if (targetView === 'library') {
+          setGradingResults(null);
+          setActivePackage(null);
+        }
+        try {
+          window.history.pushState({ view: targetView }, '');
+        } catch (e) {}
+      };
+// ... existing code ... -->
       const handleFinalizeAndGradeExam = async () => {
         if (!activePackage) return;
         setShowSubmitConfirm(false);
         setIsGrading(true);
 
         try {
-          const items = activePackage.questions.map((q, index) => {
-            const rawUser = answers[q.id] || '';
-            let isCorrect = false;
-            let userDisplay = rawUser.trim() || '(Tidak dijawab)';
-            let correctDisplay = q.correctAnswer;
-
+          const items = activePackage.questions.map((q, idx) => {
+            const rawAns = (answers[q.id] || '').trim();
             if (q.type === 'pg') {
-              isCorrect = rawUser.trim().toUpperCase() === String(q.correctAnswer).trim().toUpperCase();
-              const chosenOpt = (q.options || []).find((o) => o.key === rawUser);
-              const rightOpt = (q.options || []).find((o) => o.key === q.correctAnswer);
-              if (chosenOpt) userDisplay = `${chosenOpt.key}. ${chosenOpt.text}`;
-              if (rightOpt) correctDisplay = `${rightOpt.key}. ${rightOpt.text}`;
+              const selectedOpt = (q.options || []).find((o) => o.key === rawAns);
+              const correctOpt = (q.options || []).find((o) => o.key === q.correctAnswer);
+              const isCorrect = rawAns !== '' && rawAns === q.correctAnswer;
+              return {
+                id: q.id,
+                number: idx + 1,
+                question: q.question,
+                isCorrect,
+                score: isCorrect ? 100 : 0,
+                userAnswerDisplay: rawAns
+                  ? `${rawAns}. ${selectedOpt ? selectedOpt.text : ''}`
+                  : '(Tidak dijawab)',
+                correctAnswerDisplay: `${q.correctAnswer}. ${correctOpt ? correctOpt.text : ''}`,
+                aiFeedback: '',
+                explanation: q.explanation || '',
+                trapWarning: q.trapWarning || ''
+              };
             } else {
-              isCorrect = isEquivalentEssayAnswer(rawUser, q.correctAnswer);
+              const isCorrect = rawAns !== '' && isEquivalentEssayAnswer(rawAns, q.correctAnswer);
+              return {
+                id: q.id,
+                number: idx + 1,
+                question: q.question,
+                isCorrect,
+                score: isCorrect ? 100 : 0,
+                userAnswerDisplay: rawAns || '(Tidak dijawab)',
+                correctAnswerDisplay: q.correctAnswer,
+                aiFeedback: isCorrect
+                  ? 'Hebat! Jawaban esaimu tepat.'
+                  : 'Belum tepat, yuk baca pembahasan langkah demi langkah di bawah!',
+                explanation: q.explanation || '',
+                trapWarning: q.trapWarning || ''
+              };
             }
-
-            return {
-              id: q.id,
-              number: index + 1,
-              question: q.question,
-              isCorrect,
-              score: isCorrect ? 100 : 0,
-              userAnswerDisplay: userDisplay,
-              correctAnswerDisplay: correctDisplay,
-              aiFeedback: '',
-              explanation: q.explanation || 'Perhatikan kembali konsep pada materi ini.',
-              trapWarning: q.trapWarning || ''
-            };
           });
 
           const totalQuestions = items.length;
           const correctCount = items.filter((it) => it.isCorrect).length;
-          const finalScore = totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 0;
-          const earnedStars = correctCount * 10;
+          const finalScore =
+            totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 0;
+          const earnedStars = correctCount * 10 + (finalScore === 100 ? 25 : 0);
 
-          const newXp = xpStars + earnedStars;
-          setXpStars(newXp);
-          try {
-            localStorage.setItem('jk_xp', String(newXp));
-          } catch (e) {}
+          setXpStars((prev) => prev + earnedStars);
+          savedQuizSessionRef.current = null;
 
           setPackages((prev) =>
-            prev.map((p) => {
-              if (p.id !== activePackage.id) return p;
-              const prevBest = p.bestScore !== null && p.bestScore !== undefined ? p.bestScore : 0;
-              return { ...p, bestScore: Math.max(prevBest, finalScore) };
+            prev.map((pkg) => {
+              if (pkg.id !== activePackage.id) return pkg;
+              const nextBest =
+                pkg.bestScore === null || pkg.bestScore === undefined
+                  ? finalScore
+                  : Math.max(pkg.bestScore, finalScore);
+              return { ...pkg, bestScore: nextBest };
             })
           );
 
-          savedQuizSessionRef.current = null;
           setGradingResults({
             finalScore,
             correctCount,
@@ -1123,25 +1151,25 @@ ${summaryTopics}`;
             earnedStars,
             items
           });
-          navigateToView('results');
+          setActiveView('results');
         } finally {
           setIsGrading(false);
         }
       };
 
       const filteredPackages = packages.filter(
-        (p) => Number(p.grade) === Number(selectedGrade) && Number(p.semester) === Number(selectedSemester)
+        (pkg) => Number(pkg.grade) === selectedGrade && Number(pkg.semester) === selectedSemester
       );
       const currentQuestion =
-        activeView === 'quiz' && activePackage ? activePackage.questions[currentIdx] || null : null;
-      const answeredCount =
-        activeView === 'quiz' && activePackage
-          ? activePackage.questions.filter((q) => Boolean(answers[q.id] && answers[q.id].trim())).length
-          : 0;
-      const unsureCount =
-        activeView === 'quiz' && activePackage
-          ? activePackage.questions.filter((q) => Boolean(unsureFlags[q.id])).length
-          : 0;
+        activePackage && Array.isArray(activePackage.questions)
+          ? activePackage.questions[currentIdx] || null
+          : null;
+      const answeredCount = activePackage
+        ? activePackage.questions.filter((q) => Boolean(answers[q.id] && answers[q.id].trim())).length
+        : 0;
+      const unsureCount = activePackage
+        ? activePackage.questions.filter((q) => Boolean(unsureFlags[q.id])).length
+        : 0;
 
       const elapsedSeconds = quizStartTime ? Math.max(1, Math.round((Date.now() - quizStartTime) / 1000)) : 0;
       const elapsedMinutes = Math.floor(elapsedSeconds / 60);
@@ -1149,106 +1177,90 @@ ${summaryTopics}`;
       const elapsedDurationText =
         elapsedMinutes > 0 ? `${elapsedMinutes} mnt ${elapsedRemSec} dtk` : `${elapsedRemSec} detik`;
 
+      const RESUME_WINDOW_MS = 3 * 60 * 1000;
+      const savedSessionObj = savedQuizSessionRef.current;
+      const savedRemainingMs =
+        savedSessionObj && savedSessionObj.savedAt
+          ? Math.max(0, RESUME_WINDOW_MS - (Date.now() - savedSessionObj.savedAt))
+          : 0;
+      const activeSavedSession =
+        savedSessionObj && savedRemainingMs > 0 ? savedSessionObj : null;
+      const activeSavedRemainingSec = Math.ceil(savedRemainingMs / 1000);
+
       useEffect(() => {
-        try {
-          window.history.replaceState({ view: 'library' }, '');
-        } catch (e) {}
-      }, []);
+        if (!activeSavedSession) return;
+        const interval = setInterval(() => {
+          setSavedSessionTick((t) => t + 1);
+        }, 1000);
+        return () => clearInterval(interval);
+      }, [Boolean(activeSavedSession), savedSessionTick]);
 
-      // Deteksi parameter URL ?admin=1 dan shortcut keyboard Ctrl+Shift+A
       useEffect(() => {
-        try {
-          const params = new URLSearchParams(window.location.search);
-          if (params.get('admin') === '1') {
-            setShowAdminLoginModal(true);
-            window.history.replaceState({ view: 'library' }, '', window.location.pathname);
-          }
-        } catch (e) {}
-
-        const handleSecretAdminKey = (e) => {
-          if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key && e.key.toLowerCase() === 'a') {
-            e.preventDefault();
-            if (firebaseAuth && firebaseAuth.currentUser) {
-              setShowSettingsModal(true);
-            } else {
-              setAdminEmailInput('');
-              setLoginPasswordInput('');
-              setLoginErrorMsg('');
-              setShowAdminLoginModal(true);
-            }
-          }
-        };
-
-        window.addEventListener('keydown', handleSecretAdminKey);
-        return () => window.removeEventListener('keydown', handleSecretAdminKey);
-      }, []);
-
-      const handleBrandLogoClick = () => {
-        setActiveHeaderNav('');
-        navigateToView('library');
-
-        logoTapCountRef.current += 1;
-        if (logoTapTimerRef.current) clearTimeout(logoTapTimerRef.current);
-        if (logoTapCountRef.current >= 5) {
-          logoTapCountRef.current = 0;
-          handleOpenAdminButton();
+        if (activeView !== 'quiz' || quizSecondsLeft === null) return;
+        if (quizSecondsLeft <= 0) {
+          handleFinalizeAndGradeExam();
           return;
         }
-        logoTapTimerRef.current = setTimeout(() => {
-          logoTapCountRef.current = 0;
-        }, 1800);
+        const timer = setInterval(() => {
+          setQuizSecondsLeft((prev) => (prev !== null && prev > 0 ? prev - 1 : 0));
+        }, 1000);
+        return () => clearInterval(timer);
+      }, [activeView, quizSecondsLeft]);
+
+      const formatCountdownText = (sec) => {
+        if (sec === null || sec === undefined) return '∞';
+        const m = Math.floor(sec / 60);
+        const s = sec % 60;
+        return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
       };
 
-      const startBrandLogoLongPress = () => {
-        if (logoLongPressTimerRef.current) clearTimeout(logoLongPressTimerRef.current);
-        logoLongPressTimerRef.current = setTimeout(() => {
-          logoTapCountRef.current = 0;
-          handleOpenAdminButton();
-        }, 2000);
-      };
-
-      const cancelBrandLogoLongPress = () => {
-        if (logoLongPressTimerRef.current) {
-          clearTimeout(logoLongPressTimerRef.current);
-          logoLongPressTimerRef.current = null;
+      const startQuizWithQuestions = (pkg, questionsList, variationLabel = '', resetTimer = true) => {
+        const clonedPkg = { ...pkg, questions: questionsList };
+        setActivePackage(clonedPkg);
+        setActiveVariationLabel(variationLabel);
+        setCurrentIdx(0);
+        setAnswers({});
+        setUnsureFlags({});
+        setGradingResults(null);
+        setQuizStartTime(Date.now());
+        if (resetTimer) {
+          setQuizSecondsLeft(quizTimeLimitMinutes > 0 ? quizTimeLimitMinutes * 60 : null);
         }
+        savedQuizSessionRef.current = null;
+        setPackageChoiceModal(null);
+        setActiveView('quiz');
+        try {
+          window.history.pushState({ view: 'quiz' }, '');
+        } catch (e) {}
       };
 
-      useEffect(() => {
-        const handlePopState = () => {
-          if (showSubmitConfirm) { setShowSubmitConfirm(false); return; }
-          if (showSettingsModal) { setShowSettingsModal(false); return; }
-          if (showAdminLoginModal) { setShowAdminLoginModal(false); return; }
-          if (showUploadModal) { setShowUploadModal(false); return; }
-          if (packageChoiceModal) { setPackageChoiceModal(false); return; }
-          if (packageToDelete) { setPackageToDelete(null); return; }
-          if (infoModalType) { setInfoModalType(null); return; }
-          if (activeView !== 'library') {
-            setActiveView('library');
-            setGradingResults(null);
-            setActivePackage(null);
-          }
-        };
-        window.addEventListener('popstate', handlePopState);
-        return () => window.removeEventListener('popstate', handlePopState);
-      }, [
-        activeView,
-        showSubmitConfirm,
-        showSettingsModal,
-        showAdminLoginModal,
-        showUploadModal,
-        packageChoiceModal,
-        packageToDelete,
-        infoModalType
-      ]);
+      const handleResumeSavedSession = (session) => {
+        if (!session || !session.pkg) return;
+        setActivePackage(session.pkg);
+        setActiveVariationLabel(session.variationLabel || '');
+        setCurrentIdx(session.currentIdx || 0);
+        setAnswers(session.answers || {});
+        setUnsureFlags(session.unsureFlags || {});
+        setQuizStartTime(session.quizStartTime || Date.now());
+        if (session.quizTimeLimitMinutes !== undefined) {
+          setQuizTimeLimitMinutes(session.quizTimeLimitMinutes);
+        }
+        setQuizSecondsLeft(
+          session.quizSecondsLeft !== undefined ? session.quizSecondsLeft : null
+        );
+        savedQuizSessionRef.current = null;
+        setPackageChoiceModal(null);
+        setGradingResults(null);
+        setActiveView('quiz');
+      };
 
       return (
         <div className="min-h-screen flex flex-col justify-between">
           <div>
-            {/* HEADER ATAS (100% SESUAI GAMBAR REFERENSI - FONT CHEWY REGULAR) */}
-            <header className="sticky top-0 z-30 bg-[#171c3a] border-b border-white/10 shadow-lg font-brand">
-              <div className="max-w-7xl mx-auto px-4 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-4">
-                {/* Sisi Kiri: Lingkaran Merah Topi Toga + Juarakelas (Ketuk 5x / Tahan 2 Detik untuk Admin) */}
+            {/* STICKY HEADER TRANSPARAN 70% */}
+            <header className="sticky top-0 z-30 bg-[#171c3a]/70 backdrop-blur-md border-b border-white/10 shadow-lg">
+              <div className="max-w-5xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
+                {/* Sisi Kiri: Lingkaran Merah Topi Toga + Juarakelas (Chewy Regular) */}
                 <button
                   type="button"
                   onClick={handleBrandLogoClick}
@@ -1257,131 +1269,124 @@ ${summaryTopics}`;
                   onMouseLeave={cancelBrandLogoLongPress}
                   onTouchStart={startBrandLogoLongPress}
                   onTouchEnd={cancelBrandLogoLongPress}
-                  onTouchCancel={cancelBrandLogoLongPress}
-                  className="flex items-center gap-3.5 text-left group select-none"
+                  className="flex items-center gap-3 text-left select-none focus:outline-none group"
                 >
-                  <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-[#ef3340] flex items-center justify-center shadow-md shrink-0 group-hover:scale-105 transition-transform">
+                  <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-[#ef3340] flex items-center justify-center shadow-md shrink-0 group-active:scale-95 transition-transform">
                     <svg
                       viewBox="0 0 24 24"
-                      fill="currentColor"
-                      className="w-7 h-7 sm:w-8 sm:h-8 text-white"
+                      className="w-6 h-6 sm:w-7 sm:h-7 fill-white"
                       aria-hidden="true"
                     >
                       <path d="M12 3L1 9l4 2.18v6L12 21l7-3.82v-6l2-1.09V17h2V9L12 3zm6.82 6L12 12.72 5.18 9 12 5.28 18.82 9zM17 15.99l-5 2.73-5-2.73v-3.72L12 15l5-2.73v3.72z" />
                     </svg>
                   </div>
-                  <div>
-                    <div className="font-brand font-normal text-2xl sm:text-3xl text-[#e2f5e9] tracking-wide leading-none">
+                  <div className="leading-tight">
+                    <div className="font-brand text-2xl sm:text-3xl text-[#e2f5e6] drop-shadow-sm">
                       Juarakelas
                     </div>
-                    <p className="font-brand font-normal text-xs sm:text-sm text-white/95 mt-1 tracking-wide">
+                    <div className="font-brand text-xs sm:text-sm text-[#e2f5e6]/95 -mt-0.5">
                       Bank Soal &amp; Kisi-Kisi pintar kelas 1-6 SD
-                    </p>
+                    </div>
                   </div>
                 </button>
 
-                {/* Sisi Kanan: Tombol Kapsul Putih dengan Outline Hitam -> Kuning Saat Diklik (Admin Tersembunyi Hingga Login) */}
-                <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveHeaderNav('other');
-                      setInfoModalType('other');
-                    }}
-                    className={`font-brand font-normal px-4 sm:px-5 py-1.5 rounded-full border-2 border-slate-950 text-sm sm:text-base transition-all shadow-sm active:bg-[#facc15] active:scale-95 ${
-                      activeHeaderNav === 'other' || infoModalType === 'other'
-                        ? 'bg-[#facc15] text-slate-950'
-                        : 'bg-white hover:bg-amber-100 text-slate-950'
-                    }`}
-                  >
-                    other app
-                  </button>
+                {/* Sisi Kanan: Tombol Kapsul Chewy (Hilang saat di-scroll ke bawah) */}
+                {!isScrolled && (
+                  <nav className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 transition-all">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveHeaderNav('other');
+                        setInfoModalType('other');
+                      }}
+                      className={`font-brand px-3.5 sm:px-4 py-1.5 rounded-full border-2 border-slate-950 text-slate-950 text-xs sm:text-sm shadow transition-all ${
+                        activeHeaderNav === 'other'
+                          ? 'bg-[#facc15] scale-105'
+                          : 'bg-white hover:bg-amber-100'
+                      }`}
+                    >
+                      other app
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveHeaderNav('about');
-                      setInfoModalType('about');
-                    }}
-                    className={`font-brand font-normal px-4 sm:px-5 py-1.5 rounded-full border-2 border-slate-950 text-sm sm:text-base transition-all shadow-sm active:bg-[#facc15] active:scale-95 ${
-                      activeHeaderNav === 'about' || infoModalType === 'about'
-                        ? 'bg-[#facc15] text-slate-950'
-                        : 'bg-white hover:bg-amber-100 text-slate-950'
-                    }`}
-                  >
-                    about us
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveHeaderNav('about');
+                        setInfoModalType('about');
+                      }}
+                      className={`font-brand px-3.5 sm:px-4 py-1.5 rounded-full border-2 border-slate-950 text-slate-950 text-xs sm:text-sm shadow transition-all ${
+                        activeHeaderNav === 'about'
+                          ? 'bg-[#facc15] scale-105'
+                          : 'bg-white hover:bg-amber-100'
+                      }`}
+                    >
+                      about us
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveHeaderNav('contact');
-                      setInfoModalType('contact');
-                    }}
-                    className={`font-brand font-normal px-4 sm:px-5 py-1.5 rounded-full border-2 border-slate-950 text-sm sm:text-base transition-all shadow-sm active:bg-[#facc15] active:scale-95 ${
-                      activeHeaderNav === 'contact' || infoModalType === 'contact'
-                        ? 'bg-[#facc15] text-slate-950'
-                        : 'bg-white hover:bg-amber-100 text-slate-950'
-                    }`}
-                  >
-                    contact us
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveHeaderNav('contact');
+                        setInfoModalType('contact');
+                      }}
+                      className={`font-brand px-3.5 sm:px-4 py-1.5 rounded-full border-2 border-slate-950 text-slate-950 text-xs sm:text-sm shadow transition-all ${
+                        activeHeaderNav === 'contact'
+                          ? 'bg-[#facc15] scale-105'
+                          : 'bg-white hover:bg-amber-100'
+                      }`}
+                    >
+                      contact us
+                    </button>
 
-                  {isAdminUnlocked && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handleManualSyncAllToCloud}
-                        className="font-brand font-normal px-4 py-1.5 rounded-full bg-white hover:bg-amber-100 active:bg-[#facc15] text-slate-900 border-2 border-slate-950 text-sm sm:text-base transition-all shadow-sm active:scale-95"
-                        title={cloudSyncErrorDetail || 'Sinkronkan ke Cloud'}
-                      >
-                        {cloudSyncStatus === 'synced' ? '☁️ synced' : '☁️ sync'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setGenGrade(selectedGrade);
-                          setGenSemester(selectedSemester);
-                          setGeneratorError('');
-                          openModalWithHistory(setShowUploadModal);
-                        }}
-                        className={`font-brand font-normal px-4 py-1.5 rounded-full border-2 border-slate-950 text-sm sm:text-base transition-all shadow-sm active:bg-[#facc15] active:scale-95 ${
-                          showUploadModal
-                            ? 'bg-[#facc15] text-slate-950'
-                            : 'bg-white hover:bg-amber-100 text-slate-950'
-                        }`}
-                      >
-                        + upload pdf
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveHeaderNav('admin');
-                          handleOpenAdminButton();
-                        }}
-                        className="font-brand font-normal px-4 sm:px-5 py-1.5 rounded-full border-2 border-slate-950 text-sm sm:text-base bg-[#facc15] text-slate-950 transition-all shadow-sm active:scale-95"
-                      >
-                        ⚙️ admin
-                      </button>
-                    </>
-                  )}
-                </div>
+                    {isAdminUnlocked && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleManualSyncAllToCloud}
+                          className="font-brand px-3 py-1.5 rounded-full border-2 border-slate-950 bg-emerald-300 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm shadow"
+                        >
+                          {cloudSyncStatus === 'syncing' ? '⏳ sync' : '☁️ sync'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGeneratorError('');
+                            setShowUploadModal(true);
+                          }}
+                          className="font-brand px-3 py-1.5 rounded-full border-2 border-slate-950 bg-sky-300 hover:bg-sky-400 text-slate-950 text-xs sm:text-sm shadow"
+                        >
+                          + upload pdf
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleOpenAdminButton}
+                          className="font-brand px-3 py-1.5 rounded-full border-2 border-slate-950 bg-[#facc15] text-slate-950 text-xs sm:text-sm shadow"
+                        >
+                          ⚙️ admin
+                        </button>
+                      </>
+                    )}
+                  </nav>
+                )}
               </div>
             </header>
 
-            {/* MODAL INFO HEADER (OTHER APP / ABOUT US / CONTACT US) */}
+            {/* MODAL OTHER APP / ABOUT US / CONTACT US */}
             {infoModalType && (
               <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-4">
                 <div className="bg-white text-slate-800 rounded-3xl max-w-md w-full p-6 sm:p-7 border-2 border-indigo-100 shadow-2xl space-y-4">
                   <div className="flex items-center justify-between">
-                    <h3 className="font-brand font-normal text-xl sm:text-2xl text-slate-900">
+                    <h3 className="font-brand text-2xl text-slate-900">
                       {infoModalType === 'other' && '🚀 Other App'}
-                      {infoModalType === 'about' && '🎓 About Us — Juarakelas'}
+                      {infoModalType === 'about' && '🌟 About Us'}
                       {infoModalType === 'contact' && '📩 Contact Us'}
                     </h3>
                     <button
                       type="button"
-                      onClick={() => setInfoModalType(null)}
+                      onClick={() => {
+                        setInfoModalType(null);
+                        setActiveHeaderNav('');
+                      }}
                       className="text-slate-400 hover:text-slate-700 font-extrabold text-lg"
                     >
                       ✕
@@ -1389,7 +1394,7 @@ ${summaryTopics}`;
                   </div>
 
                   {infoModalType === 'other' && (
-                    <div className="space-y-3 text-sm text-slate-600">
+                    <div className="space-y-3 text-sm text-slate-600 leading-relaxed">
                       <p>
                         Kumpulan aplikasi edukasi dan produktivitas karya{' '}
                         <strong className="text-slate-900">Tommydomeh</strong>:
@@ -1398,26 +1403,23 @@ ${summaryTopics}`;
                         href="https://pisah-warna.vercel.app/"
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="block p-4 rounded-2xl bg-[#fbf6f8] hover:bg-[#f5ecf0] border border-slate-200/80 hover:border-indigo-400 transition-all shadow-sm hover:shadow-md group"
+                        className="flex items-center gap-3.5 p-4 rounded-2xl bg-[#fbf5f7] hover:bg-[#f6eaee] border border-rose-100 transition-all group shadow-sm"
                       >
-                        <div className="flex items-center gap-3.5">
-                          {/* Ikon Venn CMY 3 Lingkaran Sesuai Logo Pisahwarna */}
-                          <svg
-                            viewBox="0 0 64 64"
-                            className="w-11 h-11 shrink-0 group-hover:scale-105 transition-transform"
-                            aria-hidden="true"
-                          >
-                            <circle cx="32" cy="23" r="14" fill="#00AEEF" fillOpacity="0.88" />
-                            <circle cx="24" cy="37" r="14" fill="#EC008C" fillOpacity="0.88" />
-                            <circle cx="40" cy="37" r="14" fill="#FFF200" fillOpacity="0.88" />
-                          </svg>
-                          <div className="min-w-0">
-                            <div className="font-pisahwarna font-extrabold text-base sm:text-lg text-[#0f172a] tracking-wider leading-tight">
-                              PISAHWARNA
-                            </div>
-                            <p className="text-[11px] sm:text-xs font-medium text-slate-600 mt-0.5 leading-snug">
-                              Pemisah Warna Otomatis Tekstil • CIE Lab • Raster • .PSD
-                            </p>
+                        <svg
+                          viewBox="0 0 48 48"
+                          className="w-11 h-11 shrink-0 group-hover:scale-105 transition-transform"
+                          aria-hidden="true"
+                        >
+                          <circle cx="24" cy="17" r="10.5" fill="#00a8c6" fillOpacity="0.88" />
+                          <circle cx="17.5" cy="28.5" r="10.5" fill="#ec268f" fillOpacity="0.88" />
+                          <circle cx="30.5" cy="28.5" r="10.5" fill="#f9c80e" fillOpacity="0.88" />
+                        </svg>
+                        <div className="min-w-0">
+                          <div className="font-pisahwarna text-base sm:text-lg font-extrabold text-slate-900 tracking-wider">
+                            PISAHWARNA
+                          </div>
+                          <div className="text-[11px] sm:text-xs font-semibold text-slate-500 truncate">
+                            Pemisah Warna Otomatis Tekstil • CIE Lab • Raster • .PSD
                           </div>
                         </div>
                       </a>
@@ -1427,69 +1429,62 @@ ${summaryTopics}`;
                   {infoModalType === 'about' && (
                     <div className="space-y-2.5 text-sm text-slate-600 leading-relaxed">
                       <p>
-                        <strong className="text-slate-900">Juarakelas</strong> adalah platform belajar
-                        interaktif untuk membantu siswa kelas 1–6 SD berlatih soal sesuai kisi-kisi
-                        ujian sekolah secara menyenangkan.
+                        <strong className="text-slate-900">Juarakelas</strong> adalah bank soal dan
+                        kisi-kisi pintar interaktif untuk siswa kelas 1 hingga 6 SD.
                       </p>
                       <p>
-                        Dilengkapi dengan koreksi otomatis, pembahasan langkah demi langkah, serta
-                        sinkronisasi lintas perangkat (PC, iPad, iOS, dan Android).
+                        Dilengkapi penjelasan langkah demi langkah, peringatan jebakan soal, serta
+                        latihan variasi soal agar anak belajar lebih percaya diri.
                       </p>
                     </div>
                   )}
 
                   {infoModalType === 'contact' && (
-                    <div className="space-y-4 text-sm text-slate-600">
+                    <div className="space-y-4 text-sm text-slate-600 leading-relaxed">
                       <p>
                         Punya saran paket soal baru atau masukan untuk pengembangan{' '}
                         <strong className="text-slate-900">Juarakelas</strong>?
                       </p>
-                      <div className="flex flex-wrap items-center gap-4 pt-1 pb-1">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                         <a
                           href="mailto:tommydomeh@gmail.com"
-                          className="inline-flex items-center gap-2.5 text-slate-800 hover:text-indigo-600 font-semibold text-sm transition-colors group"
+                          className="flex items-center gap-2.5 p-2.5 rounded-2xl hover:bg-slate-100 transition-all group"
                         >
-                          <span className="w-8 h-8 rounded-full bg-slate-950 group-hover:bg-indigo-600 text-white flex items-center justify-center shrink-0 transition-colors">
+                          <span className="w-9 h-9 rounded-full bg-slate-950 text-white flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
                             <svg
                               viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
+                              className="w-4 h-4 fill-none stroke-current"
                               strokeWidth="2"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              className="w-4 h-4"
-                              aria-hidden="true"
                             >
-                              <rect x="2" y="4" width="20" height="16" rx="2" />
-                              <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
+                              <rect x="3" y="5" width="18" height="14" rx="2" />
+                              <path d="M3 7l9 6 9-6" />
                             </svg>
                           </span>
-                          <span>tommydomeh@gmail.com</span>
+                          <span className="font-bold text-xs sm:text-sm text-slate-800 truncate">
+                            tommydomeh@gmail.com
+                          </span>
                         </a>
 
                         <a
                           href="https://www.instagram.com/tommydomeh/"
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-2.5 text-slate-800 hover:text-pink-600 font-semibold text-sm transition-colors group"
+                          className="flex items-center gap-2.5 p-2.5 rounded-2xl hover:bg-slate-100 transition-all group"
                         >
-                          <span className="w-8 h-8 rounded-full bg-slate-950 group-hover:bg-pink-600 text-white flex items-center justify-center shrink-0 transition-colors">
+                          <span className="w-9 h-9 rounded-full bg-slate-950 text-white flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
                             <svg
                               viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
+                              className="w-4 h-4 fill-none stroke-current"
                               strokeWidth="2"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              className="w-4 h-4"
-                              aria-hidden="true"
                             >
-                              <rect x="2" y="2" width="20" height="20" rx="5" ry="5" />
-                              <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
-                              <line x1="17.5" y1="6.5" x2="17.51" y2="6.5" />
+                              <rect x="3" y="3" width="18" height="18" rx="5" />
+                              <circle cx="12" cy="12" r="4" />
+                              <circle cx="17.5" cy="6.5" r="1" fill="currentColor" stroke="none" />
                             </svg>
                           </span>
-                          <span>@tommydomeh</span>
+                          <span className="font-bold text-xs sm:text-sm text-slate-800 truncate">
+                            @tommydomeh
+                          </span>
                         </a>
                       </div>
                     </div>
@@ -1497,8 +1492,11 @@ ${summaryTopics}`;
 
                   <button
                     type="button"
-                    onClick={() => setInfoModalType(null)}
-                    className="w-full py-2.5 rounded-full bg-[#facc15] hover:brightness-95 border-2 border-slate-950 text-slate-950 font-brand font-normal text-base shadow-sm"
+                    onClick={() => {
+                      setInfoModalType(null);
+                      setActiveHeaderNav('');
+                    }}
+                    className="w-full py-3 rounded-full border-2 border-slate-950 bg-[#facc15] hover:bg-amber-400 text-slate-950 font-brand text-base shadow"
                   >
                     Tutup
                   </button>
@@ -1520,7 +1518,7 @@ ${summaryTopics}`;
                       ✕
                     </button>
                   </div>
-                  <p className="text-xs text-slate-600">
+                  <p className="text-xs text-slate-600 leading-relaxed">
                     Masuk menggunakan akun Admin terverifikasi Firebase untuk menambah paket soal,
                     mengatur API Key, dan menyinkronkan ke Cloud.
                   </p>
@@ -1535,7 +1533,7 @@ ${summaryTopics}`;
                     type="button"
                     disabled={isAuthenticatingAdmin}
                     onClick={handleGoogleAdminLogin}
-                    className="w-full py-3 px-4 rounded-2xl border-2 border-slate-200 hover:border-indigo-500 bg-white hover:bg-indigo-50/40 font-extrabold text-sm text-slate-800 flex items-center justify-center gap-2 transition-all"
+                    className="w-full py-3 rounded-2xl border-2 border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/50 text-slate-800 font-extrabold text-sm flex items-center justify-center gap-2 transition-all"
                   >
                     <span>🔑</span>
                     <span>
@@ -1543,26 +1541,32 @@ ${summaryTopics}`;
                     </span>
                   </button>
 
-                  <div className="text-center text-[11px] font-bold text-slate-400">
-                    — atau masuk dengan Email & Password Firebase —
+                  <div className="relative flex py-1 items-center">
+                    <div className="flex-grow border-t border-slate-200"></div>
+                    <span className="flex-shrink mx-3 text-[11px] font-bold text-slate-400">
+                      atau masuk dengan Email &amp; Password Firebase
+                    </span>
+                    <div className="flex-grow border-t border-slate-200"></div>
                   </div>
 
-                  <form onSubmit={handleSubmitAdminLogin} className="space-y-3">
+                  <form onSubmit={handleSubmitAdminLogin} className="space-y-3" autoComplete="off">
                     <input
                       type="email"
                       required
+                      autoComplete="off"
                       value={adminEmailInput}
                       onChange={(e) => setAdminEmailInput(e.target.value)}
                       placeholder="Email Admin Firebase"
-                      className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
+                      className="w-full px-4 py-3 rounded-2xl border-2 border-slate-200 focus:border-indigo-500 outline-none font-bold text-sm"
                     />
                     <input
                       type="password"
                       required
+                      autoComplete="new-password"
                       value={loginPasswordInput}
                       onChange={(e) => setLoginPasswordInput(e.target.value)}
                       placeholder="Password Admin"
-                      className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
+                      className="w-full px-4 py-3 rounded-2xl border-2 border-slate-200 focus:border-indigo-500 outline-none font-bold text-sm"
                     />
                     <button
                       type="submit"
@@ -1582,12 +1586,12 @@ ${summaryTopics}`;
                 <div className="bg-white text-slate-800 rounded-3xl max-w-lg w-full p-6 sm:p-7 border-2 border-indigo-100 shadow-2xl space-y-4 my-auto">
                   <div className="flex items-center justify-between">
                     <div>
-                      <h2 className="text-lg font-extrabold text-slate-900">
-                        ⚙️ Pengaturan Mode Admin
-                      </h2>
-                      <p className="text-xs text-slate-500">
-                        Login sebagai: <strong>{adminUser?.email || 'Admin'}</strong>
-                      </p>
+                      <h3 className="text-lg font-extrabold text-slate-900">⚙️ Pengaturan Admin</h3>
+                      {adminUser?.email && (
+                        <p className="text-xs font-bold text-emerald-600">
+                          Terverifikasi: {adminUser.email}
+                        </p>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -1599,37 +1603,34 @@ ${summaryTopics}`;
                   </div>
 
                   <form onSubmit={handleSaveSettings} className="space-y-4">
-                    <div className="space-y-1.5">
-                      <label className="block text-xs font-extrabold uppercase text-slate-600">
-                        Gemini API Key (AI Studio)
+                    <div>
+                      <label className="block text-xs font-extrabold uppercase text-slate-500 mb-1.5">
+                        Gemini API Key (Untuk Generate Soal AI)
                       </label>
-                      <div className="flex items-center gap-2">
+                      <div className="flex gap-2">
                         <input
-                          type="text"
-                          autoComplete="off"
-                          spellCheck="false"
+                          type={showApiKeyPlain ? 'text' : 'password'}
                           value={tempApiKeyInput}
                           onChange={(e) => setTempApiKeyInput(e.target.value)}
                           placeholder="AIzaSy..."
-                          style={showApiKeyPlain ? {} : { WebkitTextSecurity: 'disc' }}
-                          className="flex-1 px-3.5 py-2.5 rounded-xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
+                          className="flex-1 px-4 py-3 rounded-2xl border-2 border-slate-200 focus:border-indigo-500 outline-none font-mono text-xs"
                         />
                         <button
                           type="button"
                           onClick={() => setShowApiKeyPlain((v) => !v)}
-                          className="px-3 py-2.5 rounded-xl border-2 border-slate-200 text-xs font-extrabold text-slate-600"
+                          className="px-3.5 rounded-2xl border-2 border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50"
                         >
                           {showApiKeyPlain ? '🙈' : '👁️'}
                         </button>
                       </div>
-                      <label className="flex items-center gap-2 text-xs text-slate-600 pt-1 cursor-pointer">
+                      <label className="flex items-center gap-2 mt-2 text-xs text-slate-600 cursor-pointer">
                         <input
                           type="checkbox"
                           checked={tempRememberKey}
                           onChange={(e) => setTempRememberKey(e.target.checked)}
-                          className="rounded"
+                          className="rounded border-slate-300"
                         />
-                        <span>Ingat API Key di perangkat PC pribadi ini (localStorage)</span>
+                        <span>Ingat API Key di perangkat pribadi ini (nonaktifkan di komputer umum)</span>
                       </label>
                     </div>
 
@@ -1641,27 +1642,27 @@ ${summaryTopics}`;
                         <button
                           type="button"
                           onClick={handleCopyFirestoreRules}
-                          className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-extrabold"
+                          className="px-2.5 py-1 rounded-lg bg-indigo-100 hover:bg-indigo-200 text-indigo-800 font-extrabold text-xs"
                         >
                           {copiedRulesNotice ? '✅ Tersalin!' : '📋 Salin Rules'}
                         </button>
                       </div>
-                      <pre className="text-[11px] bg-slate-900 text-emerald-300 p-2.5 rounded-xl overflow-x-auto">
+                      <pre className="text-[11px] bg-slate-900 text-emerald-300 p-2.5 rounded-xl overflow-x-auto font-mono">
                         {FIRESTORE_RECOMMENDED_RULES}
                       </pre>
                     </div>
 
-                    <div className="flex items-center gap-2 pt-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                       <button
                         type="button"
                         onClick={handleLockAdmin}
-                        className="px-4 py-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-extrabold text-xs sm:text-sm border border-rose-200"
+                        className="px-4 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-extrabold text-xs"
                       >
                         🔒 Logout Admin
                       </button>
                       <button
                         type="submit"
-                        className="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs sm:text-sm shadow-md"
+                        className="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs shadow-md"
                       >
                         💾 Simpan Pengaturan
                       </button>
@@ -1671,13 +1672,13 @@ ${summaryTopics}`;
               </div>
             )}
 
-            {/* MODAL UPLOAD PDF KISI-KISI & GENERATE SOAL AI */}
+            {/* MODAL UPLOAD PDF / GENERATE SOAL BARU */}
             {showUploadModal && isAdminUnlocked && (
               <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
                 <div className="bg-white text-slate-800 rounded-3xl max-w-xl w-full p-6 sm:p-7 border-2 border-indigo-100 shadow-2xl space-y-4 my-auto">
                   <div className="flex items-center justify-between">
                     <h3 className="text-lg font-extrabold text-slate-900">
-                      📄 Upload PDF Kisi-Kisi & Buat Soal AI
+                      ✨ Buat Paket Soal dari Kisi-Kisi
                     </h3>
                     <button
                       type="button"
@@ -1689,22 +1690,16 @@ ${summaryTopics}`;
                     </button>
                   </div>
 
-                  {generatorError && (
-                    <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
-                      ⚠️ {generatorError}
-                    </div>
-                  )}
-
                   <form onSubmit={handleGeneratePackageFromKisi} className="space-y-3.5">
                     <div className="grid grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
-                          Simpan ke Kelas
+                        <label className="block text-xs font-extrabold text-slate-600 mb-1">
+                          Kelas SD
                         </label>
                         <select
                           value={genGrade}
                           onChange={(e) => setGenGrade(Number(e.target.value))}
-                          className="w-full px-3 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
+                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-bold text-sm"
                         >
                           {[1, 2, 3, 4, 5, 6].map((g) => (
                             <option key={g} value={g}>
@@ -1714,23 +1709,23 @@ ${summaryTopics}`;
                         </select>
                       </div>
                       <div>
-                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
-                          Simpan ke Semester
+                        <label className="block text-xs font-extrabold text-slate-600 mb-1">
+                          Semester
                         </label>
                         <select
                           value={genSemester}
                           onChange={(e) => setGenSemester(Number(e.target.value))}
-                          className="w-full px-3 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
+                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-bold text-sm"
                         >
-                          <option value={1}>Semester 1 (Ganjil)</option>
-                          <option value={2}>Semester 2 (Genap)</option>
+                          <option value={1}>Semester 1</option>
+                          <option value={2}>Semester 2</option>
                         </select>
                       </div>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
+                        <label className="block text-xs font-extrabold text-slate-600 mb-1">
                           Mata Pelajaran
                         </label>
                         <input
@@ -1738,13 +1733,13 @@ ${summaryTopics}`;
                           required
                           value={genSubject}
                           onChange={(e) => setGenSubject(e.target.value)}
-                          placeholder="Contoh: Matematika / Bahasa Inggris"
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
+                          placeholder="Contoh: Matematika / IPAS"
+                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-bold text-sm"
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
-                          Judul Paket Latihan
+                        <label className="block text-xs font-extrabold text-slate-600 mb-1">
+                          Judul Paket Soal
                         </label>
                         <input
                           type="text"
@@ -1752,124 +1747,243 @@ ${summaryTopics}`;
                           value={genTitle}
                           onChange={(e) => setGenTitle(e.target.value)}
                           placeholder="Contoh: Latihan ASAS Bab 1-3"
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
+                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-bold text-sm"
                         />
                       </div>
                     </div>
 
                     <div className="grid grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
+                        <label className="block text-xs font-extrabold text-slate-600 mb-1">
                           Jumlah Pilihan Ganda
                         </label>
                         <input
-                          type="text"
-                          inputMode="numeric"
+                          type="number"
+                          min="0"
+                          max="30"
                           value={genPgCount}
-                          onChange={(e) => setGenPgCount(e.target.value.replace(/\D/g, ''))}
-                          onBlur={() => {
-                            if (genPgCount === '') setGenPgCount('0');
-                          }}
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
+                          onChange={(e) => setGenPgCount(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-bold text-sm"
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] font-extrabold uppercase text-slate-500 mb-1">
-                          Jumlah Soal Esai
+                        <label className="block text-xs font-extrabold text-slate-600 mb-1">
+                          Jumlah Esai Singkat
                         </label>
                         <input
-                          type="text"
-                          inputMode="numeric"
+                          type="number"
+                          min="0"
+                          max="20"
                           value={genEssayCount}
-                          onChange={(e) => setGenEssayCount(e.target.value.replace(/\D/g, ''))}
-                          onBlur={() => {
-                            if (genEssayCount === '') setGenEssayCount('0');
-                          }}
-                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold"
+                          onChange={(e) => setGenEssayCount(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 font-bold text-sm"
                         />
                       </div>
                     </div>
 
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-extrabold uppercase text-slate-500">
-                          Sumber Kisi-Kisi:
-                        </span>
-                        <div className="inline-flex p-1 rounded-xl bg-slate-100">
-                          <button
-                            type="button"
-                            onClick={() => setInputMode('pdf')}
-                            className={`px-3 py-1 rounded-lg text-xs font-extrabold ${
-                              inputMode === 'pdf' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'
-                            }`}
-                          >
-                            Upload PDF
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setInputMode('text')}
-                            className={`px-3 py-1 rounded-lg text-xs font-extrabold ${
-                              inputMode === 'text' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'
-                            }`}
-                          >
-                            Tempel Teks
-                          </button>
-                        </div>
-                      </div>
-
-                      {inputMode === 'pdf' && (
-                        <div
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-xs font-extrabold text-slate-600">
+                          File PDF / Teks Kisi-Kisi
+                        </label>
+                        <button
+                          type="button"
                           onClick={() => fileInputRef.current?.click()}
-                          className="p-4 rounded-2xl border-2 border-dashed border-indigo-200 hover:border-indigo-500 bg-indigo-50/40 text-center cursor-pointer"
+                          className="text-xs font-extrabold text-indigo-600 hover:underline"
                         >
-                          <input
-                            ref={fileInputRef}
-                            type="file"
-                            accept="application/pdf"
-                            onChange={handlePdfFileUpload}
-                            className="hidden"
-                          />
-                          <div className="text-sm font-extrabold text-indigo-900">
-                            {isExtractingPdf
-                              ? '⏳ Sedang mengekstrak teks PDF...'
-                              : uploadedPdfName
-                              ? `📄 ${uploadedPdfName} (✓ ${uploadedPdfPages} Halaman)`
-                              : 'Klik untuk memilih file PDF Kisi-Kisi'}
-                          </div>
+                          📄 Pilih File PDF
+                        </button>
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept=".pdf"
+                          onChange={handlePdfFileUpload}
+                          className="hidden"
+                        />
+                      </div>
+                      {uploadedPdfName && (
+                        <div className="text-xs font-bold text-emerald-700 mb-1">
+                          ✅ Terbaca: {uploadedPdfName} ({uploadedPdfPages} halaman)
                         </div>
                       )}
-
                       <textarea
                         rows={4}
+                        required
                         value={kisiKisiText}
                         onChange={(e) => setKisiKisiText(e.target.value)}
-                        placeholder="Hasil ekstrak PDF atau tempel teks kisi-kisi di sini..."
-                        className="w-full p-3 rounded-2xl border-2 border-slate-200 text-xs font-semibold"
+                        className="w-full p-3 rounded-xl border-2 border-slate-200 text-xs font-medium focus:border-indigo-500 outline-none"
                       />
                     </div>
+
+                    {generatorError && (
+                      <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                        ⚠️ {generatorError}
+                      </div>
+                    )}
 
                     <button
                       type="submit"
                       disabled={isGenerating || isExtractingPdf}
-                      className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:brightness-105 text-white font-extrabold text-sm shadow-lg"
+                      className="w-full py-3.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm shadow-lg"
                     >
-                      {isGenerating ? '⏳ Sedang Meracik Soal dengan AI...' : '✨ Generate & Simpan Soal'}
+                      {isGenerating
+                        ? '⏳ AI Sedang Membuat Paket Soal...'
+                        : '🚀 Generate & Simpan ke Cloud'}
                     </button>
                   </form>
                 </div>
               </div>
             )}
 
-            {/* MODAL PILIHAN VERSI SOAL */}
+            {/* VIEW 1: LIBRARY / BANK SOAL */}
+            {activeView === 'library' && (
+              <main className="max-w-5xl mx-auto px-4 sm:px-6 pt-6 space-y-6">
+                {/* Banner Lanjutkan Soal Tadi (Aktif 3 Menit setelah klik logo kembali ke Home) */}
+                {activeSavedSession && (
+                  <div className="bg-amber-400/95 text-slate-950 rounded-3xl p-4 sm:p-5 shadow-xl border-2 border-amber-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-extrabold uppercase tracking-wider text-amber-950/80">
+                        ⏱️ Sesi Latihan Tersimpan ({activeSavedRemainingSec} detik tersisa)
+                      </div>
+                      <div className="text-base sm:text-lg font-extrabold mt-0.5">
+                        {activeSavedSession.pkg.title}
+                      </div>
+                      <div className="text-xs font-bold text-slate-900/80">
+                        Terakhir di Soal No. {(activeSavedSession.currentIdx || 0) + 1} dari{' '}
+                        {activeSavedSession.pkg.questions.length} soal
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleResumeSavedSession(activeSavedSession)}
+                      className="px-5 py-3 rounded-2xl bg-slate-950 hover:bg-slate-800 text-amber-300 font-extrabold text-xs sm:text-sm shadow-md shrink-0"
+                    >
+                      ⏩ Lanjutkan Soal Tadi
+                    </button>
+                  </div>
+                )}
+
+                {/* Filter Kelas & Semester + XP Badge */}
+                <div className="bg-white/10 backdrop-blur-md border border-white/15 rounded-3xl p-4 sm:p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="px-3 py-1 rounded-full bg-amber-400/20 border border-amber-300/40 text-amber-200 font-extrabold text-xs">
+                        ⭐ {xpStars} XP
+                      </span>
+                      <span className="text-xs font-bold text-indigo-200">
+                        Pilih Kelas &amp; Semester:
+                      </span>
+                    </div>
+
+                    <div className="inline-flex rounded-2xl bg-slate-950/50 p-1 border border-white/10">
+                      {[1, 2].map((sem) => (
+                        <button
+                          key={sem}
+                          type="button"
+                          onClick={() => setSelectedSemester(sem)}
+                          className={`px-3.5 py-1.5 rounded-xl font-extrabold text-xs transition-all ${
+                            selectedSemester === sem
+                              ? 'bg-indigo-500 text-white shadow'
+                              : 'text-indigo-200 hover:text-white'
+                          }`}
+                        >
+                          Semester {sem}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                    {[1, 2, 3, 4, 5, 6].map((grade) => (
+                      <button
+                        key={grade}
+                        type="button"
+                        onClick={() => setSelectedGrade(grade)}
+                        className={`py-2.5 px-3 rounded-2xl font-extrabold text-xs sm:text-sm border transition-all ${
+                          selectedGrade === grade
+                            ? 'bg-amber-400 border-amber-300 text-slate-950 shadow-md scale-[1.02]'
+                            : 'bg-white/10 border-white/15 text-white hover:bg-white/20'
+                        }`}
+                      >
+                        Kelas {grade}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Daftar Kartu Paket Soal */}
+                {filteredPackages.length === 0 ? (
+                  <div className="bg-white/10 backdrop-blur-md border border-white/15 rounded-3xl p-8 text-center space-y-2">
+                    <div className="text-4xl">📭</div>
+                    <h3 className="text-base sm:text-lg font-extrabold text-white">
+                      Belum Ada Paket Soal untuk Kelas {selectedGrade} Semester {selectedSemester}
+                    </h3>
+                    <p className="text-xs sm:text-sm text-indigo-200">
+                      Silakan pilih kelas atau semester lain di atas untuk mulai berlatih!
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {filteredPackages.map((pkg) => (
+                      <div
+                        key={pkg.id}
+                        className="bg-white text-slate-800 rounded-3xl p-5 sm:p-6 shadow-xl border-2 border-indigo-100 flex flex-col justify-between gap-4 hover:border-indigo-400 transition-all"
+                      >
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="px-3 py-1 rounded-full text-xs font-extrabold bg-indigo-100 text-indigo-800">
+                              {pkg.subject}
+                            </span>
+                            {pkg.bestScore !== null && pkg.bestScore !== undefined && (
+                              <span className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-emerald-100 text-emerald-700">
+                                🏆 Nilai Terbaik: {pkg.bestScore}
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="text-base sm:text-lg font-extrabold text-slate-900 leading-snug">
+                            {pkg.title}
+                          </h3>
+                          <p className="text-xs font-semibold text-slate-500">
+                            {pkg.questions.length} Soal • Kelas {pkg.grade} Semester {pkg.semester}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setPackageChoiceModal(pkg)}
+                            className="flex-1 py-3 px-4 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs sm:text-sm shadow-md transition-all"
+                          >
+                            🚀 Mulai Latihan
+                          </button>
+                          {isAdminUnlocked && !pkg.isBuiltin && (
+                            <button
+                              type="button"
+                              onClick={() => setPackageToDelete(pkg)}
+                              className="p-3 rounded-2xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-extrabold text-xs"
+                              title="Hapus Paket Soal"
+                            >
+                              🗑️
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </main>
+            )}
+
+            {/* MODAL PILIH VERSI SOAL */}
             {packageChoiceModal && (
               <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-4">
-                <div className="bg-white text-slate-800 rounded-3xl max-w-md w-full p-6 sm:p-7 border-2 border-indigo-100 shadow-2xl space-y-4">
-                  <div className="flex items-start justify-between gap-2">
+                <div className="bg-white text-slate-800 rounded-3xl max-w-md w-full p-6 border-2 border-indigo-100 shadow-2xl space-y-4">
+                  <div className="flex items-start justify-between gap-3">
                     <div>
-                      <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-indigo-100 text-indigo-700 mb-1">
+                      <span className="text-xs font-extrabold text-indigo-600 uppercase">
                         {packageChoiceModal.subject}
                       </span>
-                      <h3 className="text-lg font-extrabold text-slate-900 leading-snug">
+                      <h3 className="text-lg font-extrabold text-slate-900 mt-0.5">
                         {packageChoiceModal.title}
                       </h3>
                     </div>
@@ -1883,19 +1997,19 @@ ${summaryTopics}`;
                     </button>
                   </div>
 
-                  {savedQuizSessionRef.current &&
-                    savedQuizSessionRef.current.pkgId === packageChoiceModal.id &&
-                    Date.now() - savedQuizSessionRef.current.savedAt <= 30 * 1000 && (
+                  {activeSavedSession &&
+                    activeSavedSession.pkgId === packageChoiceModal.id && (
                       <button
                         type="button"
-                        onClick={handleResumeSavedSession}
+                        onClick={() => handleResumeSavedSession(activeSavedSession)}
                         className="w-full p-3.5 rounded-2xl bg-amber-50 border-2 border-amber-300 text-left hover:bg-amber-100 transition-all"
                       >
                         <div className="font-extrabold text-sm text-amber-900">
-                          ⏩ Lanjutkan Soal Tadi
+                          ⏩ Lanjutkan Soal Tadi ({activeSavedRemainingSec} dtk tersisa)
                         </div>
                         <div className="text-xs text-amber-700 mt-0.5">
-                          Jawabanmu masih tersimpan sementara (30 detik). Klik untuk lanjut!
+                          Jawabanmu masih tersimpan sementara. Klik untuk lanjut dari Soal{' '}
+                          {(activeSavedSession.currentIdx || 0) + 1}!
                         </div>
                       </button>
                     )}
@@ -1933,17 +2047,17 @@ ${summaryTopics}`;
                             startQuizWithQuestions(
                               packageChoiceModal,
                               packageChoiceModal.variationQuestions,
-                              'Soal Baru (Variasi)',
+                              'Versi Soal Baru',
                               true
                             )
                           }
-                          className="w-full p-4 rounded-2xl border-2 border-emerald-200 hover:border-emerald-500 text-left transition-all bg-emerald-50/60 hover:bg-emerald-50"
+                          className="w-full p-4 rounded-2xl border-2 border-emerald-200 hover:border-emerald-500 text-left transition-all bg-emerald-50/50 hover:bg-emerald-50"
                         >
-                          <div className="font-extrabold text-sm text-emerald-900">
-                            🌟 Kerjakan Soal Baru / Variasi ({packageChoiceModal.variationQuestions.length} Soal)
+                          <div className="font-extrabold text-sm text-emerald-950">
+                            🌟 Kerjakan Soal Baru ({packageChoiceModal.variationQuestions.length} Soal)
                           </div>
                           <div className="text-xs text-emerald-700 mt-0.5">
-                            Topik & kisi-kisi sama, angka dan cerita soal baru!
+                            Latihan variasi soal baru dengan kisi-kisi yang sama
                           </div>
                         </button>
                       )}
@@ -1952,12 +2066,12 @@ ${summaryTopics}`;
                       <button
                         type="button"
                         disabled={isGeneratingVariation}
-                        onClick={() => handleGenerateVariationInsidePackage(packageChoiceModal)}
-                        className="w-full py-3 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 text-white font-extrabold text-xs sm:text-sm shadow-md hover:brightness-105"
+                        onClick={() => handleGenerateVariationForPackage(packageChoiceModal)}
+                        className="w-full py-3 px-4 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs sm:text-sm shadow"
                       >
                         {isGeneratingVariation
-                          ? '⏳ Sedang Membuat Variasi Soal Baru...'
-                          : '✨ Buat Variasi Soal Baru dengan AI'}
+                          ? '⏳ Sedang Membuat Soal Baru...'
+                          : '✨ Buat Soal Baru (Admin AI)'}
                       </button>
                     )}
                   </div>
@@ -1965,179 +2079,82 @@ ${summaryTopics}`;
               </div>
             )}
 
-            {/* VIEW 1: LIBRARY / DAFTAR BANK SOAL */}
-            {activeView === 'library' && (
-              <main className="max-w-6xl mx-auto px-4 pt-6 space-y-6">
-                <div className="bg-white/10 backdrop-blur-md border border-white/15 rounded-3xl p-4 sm:p-5 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h2 className="text-base sm:text-lg font-extrabold text-white">
-                        📚 Pilih Kelas & Semester
-                      </h2>
-                      <p className="text-xs text-indigo-200">
-                        Pilih paket latihan sesuai kelasmu lalu mulai berlatih!
-                      </p>
-                    </div>
-                    <div className="inline-flex p-1 rounded-2xl bg-slate-950/40 border border-white/10">
-                      {[1, 2].map((sem) => (
-                        <button
-                          key={sem}
-                          type="button"
-                          onClick={() => setSelectedSemester(sem)}
-                          className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-all ${
-                            selectedSemester === sem
-                              ? 'bg-amber-400 text-slate-950 shadow'
-                              : 'text-indigo-200 hover:text-white'
-                          }`}
-                        >
-                          Semester {sem}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
-                    {[1, 2, 3, 4, 5, 6].map((grade) => (
-                      <button
-                        key={grade}
-                        type="button"
-                        onClick={() => setSelectedGrade(grade)}
-                        className={`py-2.5 px-3 rounded-2xl text-xs sm:text-sm font-extrabold border transition-all ${
-                          selectedGrade === grade
-                            ? 'bg-indigo-600 border-indigo-400 text-white shadow-lg shadow-indigo-600/30'
-                            : 'bg-white/5 border-white/10 text-indigo-100 hover:bg-white/10'
-                        }`}
-                      >
-                        Kelas {grade}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {filteredPackages.length === 0 ? (
-                  <div className="bg-white/10 backdrop-blur-md border border-white/15 rounded-3xl p-8 sm:p-12 text-center space-y-3">
-                    <div className="text-4xl">📭</div>
-                    <h3 className="text-lg font-extrabold text-white">
-                      Belum Ada Paket Soal untuk Kelas {selectedGrade} Semester {selectedSemester}
-                    </h3>
-                    <p className="text-xs sm:text-sm text-indigo-200 max-w-md mx-auto">
-                      {isAdminUnlocked
-                        ? 'Klik tombol "+ upload pdf" di pojok kanan atas untuk membuat paket soal baru dengan AI.'
-                        : 'Orang tua/guru dapat membuka Mode Admin untuk mengunggah kisi-kisi PDF dan membuat soal otomatis.'}
-                    </p>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {filteredPackages.map((pkg) => {
-                      const pgCount = pkg.questions.filter((q) => q.type === 'pg').length;
-                      const essayCount = pkg.questions.filter((q) => q.type === 'essay').length;
-                      const hasVar =
-                        Array.isArray(pkg.variationQuestions) && pkg.variationQuestions.length > 0;
-
-                      return (
-                        <div
-                          key={pkg.id}
-                          className="bg-white text-slate-800 rounded-3xl p-5 border-2 border-white/80 shadow-xl flex flex-col justify-between gap-4"
-                        >
-                          <div className="space-y-2.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="px-3 py-1 rounded-full text-xs font-extrabold bg-indigo-100 text-indigo-700">
-                                {pkg.subject}
-                              </span>
-                              {pkg.bestScore !== null && pkg.bestScore !== undefined ? (
-                                <span className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-emerald-100 text-emerald-700">
-                                  🏆 Nilai Terbaik: {pkg.bestScore}
-                                </span>
-                              ) : (
-                                <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-500">
-                                  Belum Dikerjakan
-                                </span>
-                              )}
-                            </div>
-
-                            <h3 className="text-base sm:text-lg font-extrabold text-slate-900 leading-snug">
-                              {pkg.title}
-                            </h3>
-
-                            <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-500">
-                              <span>📝 {pgCount} PG</span>
-                              <span>•</span>
-                              <span>✍️ {essayCount} Esai</span>
-                              {hasVar && (
-                                <>
-                                  <span>•</span>
-                                  <span className="text-emerald-600 font-extrabold">
-                                    🌟 Ada Soal Baru
-                                  </span>
-                                </>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
-                            <button
-                              type="button"
-                              onClick={() => handleClickMulaiLatihan(pkg)}
-                              className="flex-1 py-3 px-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:brightness-105 text-white font-extrabold text-sm shadow-md transition-all"
-                            >
-                              🚀 Mulai Latihan
-                            </button>
-                            {isAdminUnlocked && !pkg.isBuiltin && (
-                              <button
-                                type="button"
-                                onClick={() => setPackageToDelete(pkg)}
-                                className="p-3 rounded-2xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-extrabold text-sm border border-rose-200"
-                                title="Hapus Paket Soal"
-                              >
-                                🗑️
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </main>
-            )}
-
-            {/* VIEW 2: QUIZ / HALAMAN PENGERJAAN SOAL */}
-            {activeView === 'quiz' && currentQuestion && (
-              <main className="max-w-6xl mx-auto px-3 sm:px-4 pt-3 sm:pt-5">
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-                  <section className="lg:col-span-8 bg-white text-slate-800 rounded-3xl p-4 sm:p-6 shadow-2xl border-2 border-indigo-100 space-y-3 sm:space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+            {/* VIEW 2: QUIZ / PENGERJAAN SOAL */}
+            {activeView === 'quiz' && activePackage && currentQuestion && (
+              <main className="max-w-5xl mx-auto px-4 sm:px-6 pt-5 space-y-5">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  <section className="lg:col-span-8 bg-white text-slate-800 rounded-3xl p-5 sm:p-7 shadow-2xl border-2 border-indigo-100 space-y-4">
+                    {/* Bar Atas Kartu Soal: Nomor Soal + Pilihan & Countdown Timer di Kanan */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
                       <div className="flex items-center gap-2">
                         <span className="px-3 py-1 rounded-full text-xs font-extrabold bg-indigo-600 text-white">
                           Soal {currentIdx + 1} / {activePackage.questions.length}
                         </span>
-                        <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-100 text-slate-600">
-                          {currentQuestion.unit}
-                        </span>
+                        {currentQuestion.unit && (
+                          <span className="text-xs font-bold text-slate-500">
+                            {currentQuestion.unit}
+                          </span>
+                        )}
                       </div>
-                      <span className="text-xs font-bold text-slate-500">
-                        Terjawab: {answeredCount}/{activePackage.questions.length}
-                      </span>
+
+                      {/* Pilihan Waktu & Countdown di Kanan */}
+                      <div className="flex items-center gap-2">
+                        <div
+                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-extrabold ${
+                            quizSecondsLeft !== null && quizSecondsLeft <= 60
+                              ? 'bg-rose-50 border-rose-300 text-rose-700 animate-pulse'
+                              : 'bg-amber-50 border-amber-200 text-amber-900'
+                          }`}
+                        >
+                          <span>⏱️</span>
+                          {quizSecondsLeft !== null && (
+                            <span className="font-mono">{formatCountdownText(quizSecondsLeft)}</span>
+                          )}
+                          <select
+                            aria-label="Pilih waktu menjawab"
+                            value={quizTimeLimitMinutes}
+                            onChange={(e) => {
+                              const mins = Number(e.target.value);
+                              setQuizTimeLimitMinutes(mins);
+                              setQuizSecondsLeft(mins > 0 ? mins * 60 : null);
+                            }}
+                            className="bg-transparent font-extrabold text-xs outline-none cursor-pointer pr-0.5"
+                          >
+                            <option value={0}>Santai (∞)</option>
+                            <option value={10}>10 Mnt</option>
+                            <option value={15}>15 Mnt</option>
+                            <option value={20}>20 Mnt</option>
+                            <option value={30}>30 Mnt</option>
+                          </select>
+                        </div>
+                      </div>
                     </div>
 
+                    {/* Ilustrasi Visual Soal */}
                     {(currentQuestion.visualEmoji || currentQuestion.visualCaption) && (
-                      <div className="p-2.5 sm:p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-100 flex items-center gap-3">
-                        <div className="text-2xl sm:text-3xl shrink-0">
-                          {currentQuestion.visualEmoji || '📘'}
-                        </div>
-                        <p className="text-xs font-semibold text-indigo-900 leading-snug">
-                          {currentQuestion.visualCaption}
-                        </p>
+                      <div className="p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-100 flex items-center gap-3">
+                        {currentQuestion.visualEmoji && (
+                          <div className="text-2xl sm:text-3xl shrink-0">
+                            {currentQuestion.visualEmoji}
+                          </div>
+                        )}
+                        {currentQuestion.visualCaption && (
+                          <p className="text-xs text-indigo-950 font-semibold leading-snug">
+                            {currentQuestion.visualCaption}
+                          </p>
+                        )}
                       </div>
                     )}
 
-                    <div className="text-sm sm:text-base font-extrabold text-slate-900 whitespace-pre-line leading-relaxed">
+                    {/* Teks Pertanyaan */}
+                    <div className="text-base sm:text-lg font-extrabold text-slate-900 whitespace-pre-line leading-relaxed">
                       {currentQuestion.question}
                     </div>
 
+                    {/* Pilihan Jawaban PG atau Input Esai */}
                     {currentQuestion.type === 'pg' ? (
-                      <div className="space-y-2">
-                        {currentQuestion.options.map((opt) => {
+                      <div className="space-y-2.5 pt-1">
+                        {(currentQuestion.options || []).map((opt) => {
                           const isSelected = answers[currentQuestion.id] === opt.key;
                           return (
                             <button
@@ -2146,14 +2163,14 @@ ${summaryTopics}`;
                               onClick={() =>
                                 setAnswers((prev) => ({ ...prev, [currentQuestion.id]: opt.key }))
                               }
-                              className={`w-full p-3 sm:p-3.5 rounded-2xl border-2 text-left flex items-center gap-3 transition-all ${
+                              className={`w-full p-3.5 rounded-2xl border-2 text-left flex items-center gap-3 transition-all ${
                                 isSelected
                                   ? 'border-indigo-600 bg-indigo-50 text-indigo-950 shadow-sm'
                                   : 'border-slate-200 hover:border-indigo-300 bg-white text-slate-800'
                               }`}
                             >
                               <span
-                                className={`w-8 h-8 rounded-xl flex items-center justify-center font-extrabold text-xs shrink-0 ${
+                                className={`w-8 h-8 rounded-xl flex items-center justify-center font-extrabold text-sm shrink-0 ${
                                   isSelected
                                     ? 'bg-indigo-600 text-white'
                                     : 'bg-slate-100 text-slate-700'
@@ -2161,20 +2178,18 @@ ${summaryTopics}`;
                               >
                                 {opt.key}
                               </span>
-                              <span className="text-xs sm:text-sm font-bold leading-snug">
-                                {opt.text}
-                              </span>
+                              <span className="text-sm sm:text-base font-bold">{opt.text}</span>
                             </button>
                           );
                         })}
                       </div>
                     ) : (
-                      <div className="space-y-2">
+                      <div className="space-y-2 pt-1">
                         <label className="block text-xs font-extrabold uppercase text-slate-500">
-                          Ketik Jawaban Singkatmu di Sini:
+                          Ketik Jawaban Singkatmu:
                         </label>
-                        <textarea
-                          rows={3}
+                        <input
+                          type="text"
                           value={answers[currentQuestion.id] || ''}
                           onChange={(e) =>
                             setAnswers((prev) => ({
@@ -2183,69 +2198,60 @@ ${summaryTopics}`;
                             }))
                           }
                           placeholder="Tulis jawabanmu di sini..."
-                          className="w-full p-3.5 rounded-2xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm font-bold"
+                          className="w-full p-3.5 rounded-2xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm sm:text-base font-bold text-slate-900"
                         />
                       </div>
                     )}
 
-                    <div className="pt-3 border-t border-slate-100 grid grid-cols-3 items-center gap-2">
-                      <div className="flex justify-start">
-                        <button
-                          type="button"
-                          disabled={currentIdx === 0}
-                          onClick={() => setCurrentIdx((i) => Math.max(0, i - 1))}
-                          className={`px-3 sm:px-4 py-2.5 rounded-xl font-extrabold text-xs sm:text-sm border ${
-                            currentIdx === 0
-                              ? 'border-slate-100 text-slate-300 cursor-not-allowed'
-                              : 'border-slate-200 text-slate-700 hover:bg-slate-100'
-                          }`}
-                        >
-                          ← Sebelumnya
-                        </button>
-                      </div>
+                    {/* Tombol Navigasi Soal Sebelumnya / Ragu-Ragu / Selanjutnya */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
+                      <button
+                        type="button"
+                        disabled={currentIdx === 0}
+                        onClick={() => setCurrentIdx((i) => Math.max(0, i - 1))}
+                        className="px-4 py-2.5 rounded-xl border-2 border-slate-200 disabled:opacity-40 font-extrabold text-xs sm:text-sm text-slate-700 hover:bg-slate-50"
+                      >
+                        ⬅️ Sebelumnya
+                      </button>
 
-                      <div className="flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setUnsureFlags((prev) => ({
+                            ...prev,
+                            [currentQuestion.id]: !prev[currentQuestion.id]
+                          }))
+                        }
+                        className={`px-3.5 py-2.5 rounded-xl border-2 font-extrabold text-xs sm:text-sm transition-all ${
+                          unsureFlags[currentQuestion.id]
+                            ? 'bg-amber-400 border-amber-500 text-slate-950'
+                            : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+                        }`}
+                      >
+                        🚩 {unsureFlags[currentQuestion.id] ? 'Ditandai Ragu' : 'Ragu-Ragu'}
+                      </button>
+
+                      {currentIdx < activePackage.questions.length - 1 ? (
                         <button
                           type="button"
                           onClick={() =>
-                            setUnsureFlags((prev) => ({
-                              ...prev,
-                              [currentQuestion.id]: !prev[currentQuestion.id]
-                            }))
+                            setCurrentIdx((i) =>
+                              Math.min(activePackage.questions.length - 1, i + 1)
+                            )
                           }
-                          className={`px-3 sm:px-4 py-2.5 rounded-xl font-extrabold text-xs sm:text-sm border transition-all ${
-                            unsureFlags[currentQuestion.id]
-                              ? 'bg-amber-400 border-amber-500 text-slate-950'
-                              : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
-                          }`}
+                          className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs sm:text-sm shadow"
                         >
-                          ❓ Ragu-ragu
+                          Selanjutnya ➡️
                         </button>
-                      </div>
-
-                      <div className="flex justify-end">
-                        {currentIdx < activePackage.questions.length - 1 ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setCurrentIdx((i) =>
-                                Math.min(activePackage.questions.length - 1, i + 1)
-                              )
-                            }
-                            className="px-3 sm:px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs sm:text-sm shadow"
-                          >
-                            Selanjutnya →
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setShowSubmitConfirm(true)}
-                            className="px-3 sm:px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm shadow"
-                          >
-                            ✅ Kumpulkan
-                          </button>
-                        )}
-                      </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setShowSubmitConfirm(true)}
+                          className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm shadow"
+                        >
+                          ✅ Selesai & Cek Nilai
+                        </button>
+                      )}
                     </div>
                   </section>
 
