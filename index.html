@@ -482,76 +482,60 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
       throw lastError || new Error('Gagal menghubungi server Gemini.');
     }
 
-    function parseJsonLenient(rawText) {
-      let cleaned = String(rawText || '').trim();
-      cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    function parseBlockQuestions(rawText) {
+      const text = String(rawText || '').trim();
+      if (!text) return [];
+      const blocks = text.split(/===SOAL===/i).map((b) => b.trim()).filter(Boolean);
+      const parsedList = [];
 
-      const firstArr = cleaned.indexOf('[');
-      const firstObj = cleaned.indexOf('{');
-      let startIdx = -1;
-      if (firstArr !== -1 && firstObj !== -1) {
-        startIdx = Math.min(firstArr, firstObj);
-      } else {
-        startIdx = Math.max(firstArr, firstObj);
-      }
-      if (startIdx > 0) {
-        cleaned = cleaned.slice(startIdx).trim();
-      }
+      for (const block of blocks) {
+        const getField = (name) => {
+          const regex = new RegExp(`===FIELD:${name}===\\s*([\\s\\S]*?)(?====FIELD:[A-Z_]+===|$)`, 'i');
+          const match = block.match(regex);
+          return match ? match[1].trim() : '';
+        };
 
-      // 1. Coba parse langsung (responseSchema Gemini biasanya sudah 100% valid)
-      try {
-        return JSON.parse(cleaned);
-      } catch (_) {}
+        const rawType = getField('TYPE').toLowerCase();
+        const type = rawType.includes('essay') || rawType.includes('esai') ? 'essay' : 'pg';
+        const unit = getField('UNIT');
+        const visualEmoji = getField('EMOJI');
+        const visualCaption = getField('CAPTION');
+        const question = getField('QUESTION');
+        const optA = getField('OPT_A');
+        const optB = getField('OPT_B');
+        const optC = getField('OPT_C');
+        const optD = getField('OPT_D');
+        const correctAnswer = getField('ANSWER');
+        const explanation = getField('EXPLANATION');
+        const trapWarning = getField('TRAP');
 
-      // 2. Bersihkan trailing comma & karakter kontrol tersembunyi tanpa merusak tanda kutip valid
-      let sanitized = '';
-      for (let i = 0; i < cleaned.length; i++) {
-        const code = cleaned.charCodeAt(i);
-        if (code < 32 && code !== 10 && code !== 13 && code !== 9) continue;
-        sanitized += cleaned[i];
-      }
-      const noTrailing = sanitized.replace(/,\s*([}\]])/g, '$1');
-      try {
-        return JSON.parse(noTrailing);
-      } catch (_) {}
+        if (!question || !correctAnswer) continue;
 
-      // 3. Jika terpotong di akhir, ekstrak semua objek soal {...} yang sudah utuh
-      const startArr = noTrailing.indexOf('[');
-      if (startArr !== -1) {
-        const extractedItems = [];
-        let objStart = -1;
-        let depth = 0;
-        let strOpen = false;
-        let esc = false;
-        for (let i = startArr; i < noTrailing.length; i++) {
-          const c = noTrailing[i];
-          if (esc) { esc = false; continue; }
-          if (c === '\\') { esc = true; continue; }
-          if (c === '"') { strOpen = !strOpen; continue; }
-          if (strOpen) continue;
-          if (c === '{') {
-            if (depth === 0) objStart = i;
-            depth++;
-          } else if (c === '}') {
-            depth--;
-            if (depth === 0 && objStart !== -1) {
-              const candidateObj = noTrailing.slice(objStart, i + 1).replace(/,\s*([}\]])/g, '$1');
-              try {
-                const parsedObj = JSON.parse(candidateObj);
-                if (parsedObj && typeof parsedObj === 'object' && parsedObj.question) {
-                  extractedItems.push(parsedObj);
-                }
-              } catch (_) {}
-              objStart = -1;
-            }
-          }
-        }
-        if (extractedItems.length > 0) {
-          return extractedItems;
-        }
+        const options =
+          type === 'pg'
+            ? [
+                { key: 'A', text: optA || 'Pilihan A' },
+                { key: 'B', text: optB || 'Pilihan B' },
+                { key: 'C', text: optC || 'Pilihan C' },
+                { key: 'D', text: optD || 'Pilihan D' }
+              ]
+            : [];
+
+        parsedList.push({
+          type,
+          unit,
+          visualEmoji,
+          visualCaption,
+          question,
+          options,
+          correctAnswer:
+            type === 'pg' ? correctAnswer.trim().toUpperCase().charAt(0) : correctAnswer.trim(),
+          explanation,
+          trapWarning
+        });
       }
 
-      throw new Error('Respons AI tidak lengkap. Coba kurangi jumlah soal atau klik Generate ulang.');
+      return parsedList;
     }
 
     const NUMBER_WORD_TO_DIGIT = {
@@ -1109,38 +1093,8 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
         setGeneratingProgressText('');
         setGeneratorError('');
         try {
-          const questionSchema = {
-            type: 'ARRAY',
-            items: {
-              type: 'OBJECT',
-              properties: {
-                id: { type: 'STRING' },
-                type: { type: 'STRING' },
-                unit: { type: 'STRING' },
-                visualEmoji: { type: 'STRING' },
-                visualCaption: { type: 'STRING' },
-                question: { type: 'STRING' },
-                options: {
-                  type: 'ARRAY',
-                  items: {
-                    type: 'OBJECT',
-                    properties: {
-                      key: { type: 'STRING' },
-                      text: { type: 'STRING' }
-                    },
-                    required: ['key', 'text']
-                  }
-                },
-                correctAnswer: { type: 'STRING' },
-                explanation: { type: 'STRING' },
-                trapWarning: { type: 'STRING' }
-              },
-              required: ['type', 'question', 'correctAnswer', 'explanation']
-            }
-          };
-
-          // Pecah permintaan soal menjadi batch kecil (maksimal 6 soal per batch) agar JSON tidak pernah kepanjangan/error
-          const BATCH_SIZE = 6;
+          // Pecah permintaan soal menjadi batch kecil (5 soal per batch) dengan format pemisah khusus agar 100% bebas error JSON
+          const BATCH_SIZE = 5;
           const taskQueue = [];
           for (let i = 0; i < pgNum; i++) taskQueue.push('pg');
           for (let i = 0; i < essayNum; i++) taskQueue.push('essay');
@@ -1159,18 +1113,43 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
           }
 
           const buildBatchPrompt = (b, batchIndex, totalBatches) => `Kamu adalah guru SD profesional di Indonesia. Buatlah soal latihan nomor ${b.startNo} sampai ${b.endNo} (Batch ${batchIndex + 1} dari ${totalBatches}) untuk Kelas ${genGrade} SD Semester ${genSemester}, Mata Pelajaran: ${genSubject}, Judul: ${genTitle}.
-Jumlah soal pada batch ini: ${b.pg} Pilihan Ganda (type: "pg", 4 opsi A, B, C, D) dan ${b.essay} Esai singkat (type: "essay").
+Jumlah soal pada batch ini: ${b.pg} Pilihan Ganda (TYPE: pg) dan ${b.essay} Esai singkat (TYPE: essay).
 ATURAN PENTING:
-1. Buat pertanyaan ringkas, padat, dan jelas untuk anak SD (hindari paragraf terlalu panjang).
+1. Buat pertanyaan ringkas, padat, dan jelas untuk anak SD.
 2. Jangan membuat soal esai yang menyuruh anak menggambar tabel, garis bilangan, atau cara bersusun/porogapit. Semua jawaban esai harus bisa diketik singkat di HP/iPad.
-3. Untuk jawaban berurutan/pola, tuliskan correctAnswer dalam format koma ringkas (contoh: "Hati, Bintang").
-4. Hindari tanda kutip ganda (") di dalam teks isi; gunakan tanda kutip tunggal (') jika mengutip kata/kalimat.
-5. Sertakan visualEmoji, visualCaption singkat, explanation ringkas (2-3 kalimat), dan trapWarning singkat.
+3. Untuk jawaban berurutan/pola, tuliskan ANSWER dalam format koma ringkas (contoh: Hati, Bintang).
+4. JANGAN gunakan format JSON. Gunakan HANYA format blok pemisah persis seperti templat di bawah ini untuk setiap soal:
+
+===SOAL===
+===FIELD:TYPE===
+pg
+===FIELD:UNIT===
+Bab / Topik Singkat
+===FIELD:EMOJI===
+🇮🇩✨
+===FIELD:CAPTION===
+Keterangan ilustrasi singkat
+===FIELD:QUESTION===
+Tulis teks pertanyaan lengkap di sini
+===FIELD:OPT_A===
+Teks pilihan A (kosongkan jika essay)
+===FIELD:OPT_B===
+Teks pilihan B (kosongkan jika essay)
+===FIELD:OPT_C===
+Teks pilihan C (kosongkan jika essay)
+===FIELD:OPT_D===
+Teks pilihan D (kosongkan jika essay)
+===FIELD:ANSWER===
+A
+===FIELD:EXPLANATION===
+Pembahasan singkat 2-3 kalimat
+===FIELD:TRAP===
+Peringatan jebakan singkat
 
 Berdasarkan Kisi-Kisi berikut:
 ${kisiKisiText.slice(0, 12000)}
 
-Kembalikan HANYA JSON array berisi ${b.pg + b.essay} objek soal.`;
+Buat tepat ${b.pg + b.essay} blok ===SOAL=== sekarang.`;
 
           let combinedQuestions = [];
           for (let idx = 0; idx < batches.length; idx++) {
@@ -1179,22 +1158,18 @@ Kembalikan HANYA JSON array berisi ${b.pg + b.essay} objek soal.`;
               `⏳ Membuat Soal No. ${b.startNo}–${b.endNo} (${idx + 1}/${batches.length})...`
             );
             const data = await fetchGeminiWithRetry(geminiApiKey, {
-              contents: [{ parts: [{ text: buildBatchPrompt(b, idx, batches.length) }] }],
-              generationConfig: {
-                responseMimeType: 'application/json',
-                responseSchema: questionSchema
-              }
+              contents: [{ parts: [{ text: buildBatchPrompt(b, idx, batches.length) }] }]
             });
 
-            const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-            const parsedBatch = parseJsonLenient(rawText);
+            const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            const parsedBatch = parseBlockQuestions(rawText);
             if (Array.isArray(parsedBatch) && parsedBatch.length > 0) {
               combinedQuestions = combinedQuestions.concat(parsedBatch);
             }
           }
 
           if (combinedQuestions.length === 0) {
-            throw new Error('AI tidak mengembalikan daftar soal yang valid.');
+            throw new Error('AI tidak mengembalikan daftar soal yang valid. Silakan coba klik Generate lagi.');
           }
 
           combinedQuestions = combinedQuestions.map((q, idx) => ({
@@ -1233,19 +1208,48 @@ Kembalikan HANYA JSON array berisi ${b.pg + b.essay} objek soal.`;
         setIsGeneratingVariation(true);
         try {
           const prompt = `Buatlah ${pkg.questions.length} soal variasi BARU (angka, cerita, dan nama tokoh berbeda) tetapi menguji kompetensi yang sama persis dengan soal berikut untuk Kelas ${pkg.grade} SD Mapel ${pkg.subject}.
-Aturan Esai: jawaban singkat mudah diketik di HP/iPad, kunci berpola dipisah koma (contoh: "Hati, Bintang").
+Aturan Esai: jawaban singkat mudah diketik di HP/iPad, kunci berpola dipisah koma (contoh: Hati, Bintang).
+JANGAN gunakan JSON. Gunakan HANYA format blok pemisah berikut untuk setiap soal:
+
+===SOAL===
+===FIELD:TYPE===
+pg
+===FIELD:UNIT===
+Bab / Topik Singkat
+===FIELD:EMOJI===
+✨📘
+===FIELD:CAPTION===
+Keterangan ilustrasi singkat
+===FIELD:QUESTION===
+Teks pertanyaan baru
+===FIELD:OPT_A===
+Pilihan A (kosongkan jika essay)
+===FIELD:OPT_B===
+Pilihan B (kosongkan jika essay)
+===FIELD:OPT_C===
+Pilihan C (kosongkan jika essay)
+===FIELD:OPT_D===
+Pilihan D (kosongkan jika essay)
+===FIELD:ANSWER===
+A
+===FIELD:EXPLANATION===
+Pembahasan singkat
+===FIELD:TRAP===
+Peringatan jebakan singkat
+
 Soal Referensi:
-${JSON.stringify(pkg.questions.map((q) => ({ type: q.type, unit: q.unit, question: q.question })))}
-Kembalikan HANYA JSON array objek soal dengan struktur persis sama.`;
+${pkg.questions.map((q, i) => `${i + 1}. [${q.type}] (${q.unit || ''}) ${q.question}`).join('\n')}`;
 
           const data = await fetchGeminiWithRetry(geminiApiKey, {
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { responseMimeType: 'application/json' }
+            contents: [{ parts: [{ text: prompt }] }]
           });
-          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-          const parsedVar = parseJsonLenient(rawText);
+          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          const parsedVar = parseBlockQuestions(rawText);
           if (Array.isArray(parsedVar) && parsedVar.length > 0) {
-            const updatedPkg = { ...pkg, variationQuestions: parsedVar };
+            const updatedPkg = {
+              ...pkg,
+              variationQuestions: parsedVar.map((q, idx) => ({ ...q, id: q.id || `var_q_${idx + 1}` }))
+            };
             setPackages((prev) => prev.map((p) => (p.id === pkg.id ? updatedPkg : p)));
             setPackageChoiceModal(updatedPkg);
             await savePackageToCloud(updatedPkg);
