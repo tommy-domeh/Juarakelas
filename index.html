@@ -87,19 +87,104 @@
     const { useState, useEffect, useRef } = React;
 
     // =========================================================================
-    // WEB AUDIO API SOUND EFFECTS ENGINE (ANTI-SUSPEND & AUTO-UNLOCK)
+    // MOBILE-FIRST WEB AUDIO + HTML5 WAV FALLBACK SFX ENGINE (iOS / iPadOS / Android)
     // =========================================================================
     class WaygroundSfxEngine {
       constructor() {
         this.ctx = null;
         this.muted = localStorage.getItem('jk_sfx_muted') === 'true';
-        this.resumingPromise = null;
+        this.isUnlocked = false;
+        this.wavCache = {};
         this.bindGlobalUnlockListeners();
       }
 
-      // Membuka kunci & membangunkan kembali AudioContext setelah jeda lama / pindah tab
-      async ensureAudioReady() {
-        if (this.muted) return null;
+      // Membuat Data-URI WAV PCM 16-bit murni di memori (lolos pembatasan WebAudio iOS/iPadOS)
+      createWavDataUri(notes, sampleRate = 22050) {
+        let totalSamples = 0;
+        notes.forEach((n) => {
+          const endSample = Math.ceil(((n.delay || 0) + n.duration) * sampleRate);
+          if (endSample > totalSamples) totalSamples = endSample;
+        });
+        totalSamples = Math.max(totalSamples, 1);
+
+        const buffer = new ArrayBuffer(44 + totalSamples * 2);
+        const view = new DataView(buffer);
+        const writeStr = (offset, str) => {
+          for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+        };
+
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + totalSamples * 2, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, 'data');
+        view.setUint32(40, totalSamples * 2, true);
+
+        const samples = new Float32Array(totalSamples);
+        notes.forEach((n) => {
+          const startIdx = Math.floor((n.delay || 0) * sampleRate);
+          const len = Math.floor(n.duration * sampleRate);
+          const f0 = n.freq;
+          const f1 = n.slideFreq || n.freq;
+          const gain = n.gain || 0.25;
+          const type = n.type || 'triangle';
+
+          for (let i = 0; i < len && startIdx + i < totalSamples; i++) {
+            const p = i / len;
+            const t = i / sampleRate;
+            const freq = f0 * Math.pow(f1 / f0, p);
+            const env = Math.min(1, p * 20) * Math.pow(1 - p, 1.4);
+            const phase = 2 * Math.PI * freq * t;
+            let wave = Math.sin(phase);
+            if (type === 'triangle') {
+              wave = (2 / Math.PI) * Math.asin(Math.sin(phase));
+            }
+            samples[startIdx + i] += wave * gain * env;
+          }
+        });
+
+        for (let i = 0; i < totalSamples; i++) {
+          const clamped = Math.max(-1, Math.min(1, samples[i]));
+          view.setInt16(44 + i * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+        }
+
+        const bytes = new Uint8Array(buffer);
+        let binary = '';
+        for (let i = 0; i < bytes.byteLength; i++) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        return 'data:audio/wav;base64,' + btoa(binary);
+      }
+
+      getCachedWavUri(key, notesBuilder) {
+        if (!this.wavCache[key]) {
+          this.wavCache[key] = this.createWavDataUri(notesBuilder());
+        }
+        return this.wavCache[key];
+      }
+
+      playHtml5Wav(key, notesBuilder) {
+        if (this.muted) return;
+        try {
+          const uri = this.getCachedWavUri(key, notesBuilder);
+          const audio = new Audio(uri);
+          audio.volume = 0.85;
+          const playPromise = audio.play();
+          if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch(() => {});
+          }
+        } catch (e) {}
+      }
+
+      // Sinkron tanpa await agar tetap berada dalam call-stack tap/klik asli iOS Safari & Chrome Android
+      unlockSync() {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) return null;
 
@@ -108,88 +193,94 @@
         }
 
         if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
-          if (!this.resumingPromise) {
-            this.resumingPromise = this.ctx
-              .resume()
-              .catch(() => {})
-              .finally(() => {
-                this.resumingPromise = null;
-              });
-          }
-          await this.resumingPromise;
+          try {
+            this.ctx.resume().catch(() => {});
+          } catch (e) {}
         }
 
-        return this.ctx.state === 'running' ? this.ctx : null;
-      }
+        if (!this.isUnlocked) {
+          try {
+            const buffer = this.ctx.createBuffer(1, 1, 22050);
+            const source = this.ctx.createBufferSource();
+            source.buffer = buffer;
+            source.connect(this.ctx.destination);
+            source.start(0);
+            this.isUnlocked = true;
+          } catch (e) {}
+        }
 
-      // Memutar pulsa hening 10ms (gain 0.0001) untuk membuka kunci audio mobile/Safari
-      unlockChannelPulse(ctx) {
-        if (!ctx || ctx.state !== 'running') return;
-        try {
-          const now = ctx.currentTime;
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(220, now);
-          gain.gain.setValueAtTime(0.0001, now);
-          gain.gain.exponentialRampToValueAtTime(0.00001, now + 0.01);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start(now);
-          osc.stop(now + 0.012);
-        } catch (e) {}
+        return this.ctx;
       }
 
       bindGlobalUnlockListeners() {
-        const handleWakeAudio = async () => {
-          if (this.muted) return;
-          const ctx = await this.ensureAudioReady();
-          if (ctx) {
-            this.unlockChannelPulse(ctx);
-          }
+        const wakeAudio = () => {
+          this.unlockSync();
         };
-
-        window.addEventListener('pointerdown', handleWakeAudio, { passive: true });
-        window.addEventListener('keydown', handleWakeAudio, { passive: true });
+        ['touchstart', 'touchend', 'pointerdown', 'mousedown', 'keydown'].forEach((evt) => {
+          window.addEventListener(evt, wakeAudio, { capture: true, passive: true });
+        });
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible') {
-            handleWakeAudio();
+            this.unlockSync();
           }
         });
       }
 
       setMuted(val) {
         this.muted = Boolean(val);
+        if (!this.muted) {
+          this.unlockSync();
+        }
         try {
           localStorage.setItem('jk_sfx_muted', String(this.muted));
         } catch (e) {}
       }
 
-      async playTone(freq, type = 'sine', duration = 0.12, gainVal = 0.14, delay = 0, slideFreq = null) {
-        const ctx = await this.ensureAudioReady();
-        if (!ctx) return;
+      scheduleWebAudioNotes(notes) {
+        if (this.muted) return false;
+        const ctx = this.unlockSync();
+        if (!ctx) return false;
+
         try {
-          const now = ctx.currentTime + delay;
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = type;
-          osc.frequency.setValueAtTime(freq, now);
-          if (slideFreq) {
-            osc.frequency.exponentialRampToValueAtTime(slideFreq, now + duration);
-          }
-          gain.gain.setValueAtTime(0.001, now);
-          gain.gain.exponentialRampToValueAtTime(gainVal, now + 0.015);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start(now);
-          osc.stop(now + duration + 0.02);
-        } catch (e) {}
+          const baseTime = ctx.currentTime;
+          notes.forEach((n) => {
+            const now = baseTime + (n.delay || 0);
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = n.type || 'triangle';
+            osc.frequency.setValueAtTime(n.freq, now);
+            if (n.slideFreq) {
+              osc.frequency.exponentialRampToValueAtTime(n.slideFreq, now + n.duration);
+            }
+            const g = n.gain || 0.22;
+            gain.gain.setValueAtTime(0.001, now);
+            gain.gain.linearRampToValueAtTime(g, now + 0.01);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + n.duration);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now);
+            osc.stop(now + n.duration + 0.02);
+          });
+          return ctx.state === 'running';
+        } catch (e) {
+          return false;
+        }
+      }
+
+      triggerNotes(cacheKey, notesBuilder) {
+        if (this.muted) return;
+        const notes = notesBuilder();
+        const webAudioRunning = this.scheduleWebAudioNotes(notes);
+        if (!webAudioRunning) {
+          this.playHtml5Wav(cacheKey, () => notes);
+        }
       }
 
       // Efek klik tombol 3D empuk
-      async playTap() {
-        await this.playTone(420, 'triangle', 0.08, 0.15, 0, 680);
+      playTap() {
+        this.triggerNotes('tap', () => [
+          { freq: 440, slideFreq: 720, type: 'triangle', duration: 0.085, gain: 0.24, delay: 0 }
+        ]);
       }
 
       pop() {
@@ -197,10 +288,13 @@
       }
 
       // Efek memilih jawaban dengan pitch naik mengikuti combo berurutan
-      async playSelect(combo = 1) {
-        const base = 480 + Math.min(combo, 8) * 45;
-        await this.playTone(base, 'sine', 0.1, 0.15, 0, base * 1.25);
-        this.playTone(base * 1.25, 'triangle', 0.12, 0.12, 0.06);
+      playSelect(combo = 1) {
+        const clampedCombo = Math.min(combo, 8);
+        const base = 480 + clampedCombo * 45;
+        this.triggerNotes(`select_${clampedCombo}`, () => [
+          { freq: base, slideFreq: base * 1.25, type: 'sine', duration: 0.1, gain: 0.24, delay: 0 },
+          { freq: base * 1.25, type: 'triangle', duration: 0.12, gain: 0.2, delay: 0.055 }
+        ]);
       }
 
       select(combo = 1) {
@@ -208,12 +302,13 @@
       }
 
       // Efek kartu Power-Up aktif
-      async playPowerUp() {
-        await this.ensureAudioReady();
-        const notes = [523.25, 659.25, 783.99, 1046.5];
-        notes.forEach((n, idx) => {
-          this.playTone(n, 'triangle', 0.14, 0.14, idx * 0.055);
-        });
+      playPowerUp() {
+        this.triggerNotes('powerup', () => [
+          { freq: 523.25, type: 'triangle', duration: 0.13, gain: 0.22, delay: 0 },
+          { freq: 659.25, type: 'triangle', duration: 0.13, gain: 0.22, delay: 0.05 },
+          { freq: 783.99, type: 'triangle', duration: 0.13, gain: 0.22, delay: 0.1 },
+          { freq: 1046.5, type: 'triangle', duration: 0.18, gain: 0.24, delay: 0.15 }
+        ]);
       }
 
       powerUp() {
@@ -221,8 +316,10 @@
       }
 
       // Efek detak halus 15 detik terakhir
-      async playTick(urgent = false) {
-        await this.playTone(urgent ? 920 : 740, 'sine', 0.055, 0.09, 0);
+      playTick(urgent = false) {
+        this.triggerNotes(urgent ? 'tick_urgent' : 'tick_normal', () => [
+          { freq: urgent ? 940 : 760, type: 'sine', duration: 0.06, gain: 0.18, delay: 0 }
+        ]);
       }
 
       tick(urgent = false) {
@@ -230,20 +327,20 @@
       }
 
       // Nada hasil nilai (fanfare untuk >= 70, penyemangat untuk < 70)
-      async playResult(isHigh = true) {
-        await this.ensureAudioReady();
+      playResult(isHigh = true) {
         if (isHigh) {
-          const seq = [
-            { f: 523.25, d: 0.13, t: 0 },
-            { f: 659.25, d: 0.13, t: 0.13 },
-            { f: 783.99, d: 0.13, t: 0.26 },
-            { f: 1046.5, d: 0.35, t: 0.39 }
-          ];
-          seq.forEach((s) => this.playTone(s.f, 'triangle', s.d, 0.16, s.t));
+          this.triggerNotes('result_high', () => [
+            { freq: 523.25, type: 'triangle', duration: 0.13, gain: 0.25, delay: 0 },
+            { freq: 659.25, type: 'triangle', duration: 0.13, gain: 0.25, delay: 0.12 },
+            { freq: 783.99, type: 'triangle', duration: 0.13, gain: 0.25, delay: 0.24 },
+            { freq: 1046.5, type: 'triangle', duration: 0.34, gain: 0.28, delay: 0.36 }
+          ]);
         } else {
-          this.playTone(440, 'triangle', 0.16, 0.13, 0);
-          this.playTone(493.88, 'triangle', 0.16, 0.13, 0.15);
-          this.playTone(587.33, 'triangle', 0.26, 0.14, 0.3);
+          this.triggerNotes('result_low', () => [
+            { freq: 440, type: 'triangle', duration: 0.15, gain: 0.22, delay: 0 },
+            { freq: 493.88, type: 'triangle', duration: 0.15, gain: 0.22, delay: 0.14 },
+            { freq: 587.33, type: 'triangle', duration: 0.26, gain: 0.24, delay: 0.28 }
+          ]);
         }
       }
 
@@ -1002,13 +1099,12 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
         "}"
       ].join('\n');
 
-      const handleToggleMuteSfx = async () => {
+      const handleToggleMuteSfx = () => {
         const nextMuted = !sfxMuted;
         setSfxMuted(nextMuted);
         sfx.setMuted(nextMuted);
         if (!nextMuted) {
-          const ctx = await sfx.ensureAudioReady();
-          if (ctx) sfx.unlockChannelPulse(ctx);
+          sfx.unlockSync();
           sfx.playTap();
         }
       };
