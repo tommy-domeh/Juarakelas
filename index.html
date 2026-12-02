@@ -87,26 +87,75 @@
     const { useState, useEffect, useRef } = React;
 
     // =========================================================================
-    // WEB AUDIO API SOUND EFFECTS ENGINE (TANPA MUSIK LATAR / NO BGM)
+    // WEB AUDIO API SOUND EFFECTS ENGINE (ANTI-SUSPEND & AUTO-UNLOCK)
     // =========================================================================
     class WaygroundSfxEngine {
       constructor() {
         this.ctx = null;
         this.muted = localStorage.getItem('jk_sfx_muted') === 'true';
+        this.resumingPromise = null;
+        this.bindGlobalUnlockListeners();
       }
 
-      ensureContext() {
+      // Membuka kunci & membangunkan kembali AudioContext setelah jeda lama / pindah tab
+      async ensureAudioReady() {
         if (this.muted) return null;
-        if (!this.ctx) {
-          const AudioCtx = window.AudioContext || window.webkitAudioContext;
-          if (AudioCtx) {
-            this.ctx = new AudioCtx();
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return null;
+
+        if (!this.ctx || this.ctx.state === 'closed') {
+          this.ctx = new AudioCtx();
+        }
+
+        if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
+          if (!this.resumingPromise) {
+            this.resumingPromise = this.ctx
+              .resume()
+              .catch(() => {})
+              .finally(() => {
+                this.resumingPromise = null;
+              });
           }
+          await this.resumingPromise;
         }
-        if (this.ctx && this.ctx.state === 'suspended') {
-          this.ctx.resume().catch(() => {});
-        }
-        return this.ctx;
+
+        return this.ctx.state === 'running' ? this.ctx : null;
+      }
+
+      // Memutar pulsa hening 10ms (gain 0.0001) untuk membuka kunci audio mobile/Safari
+      unlockChannelPulse(ctx) {
+        if (!ctx || ctx.state !== 'running') return;
+        try {
+          const now = ctx.currentTime;
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(220, now);
+          gain.gain.setValueAtTime(0.0001, now);
+          gain.gain.exponentialRampToValueAtTime(0.00001, now + 0.01);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now);
+          osc.stop(now + 0.012);
+        } catch (e) {}
+      }
+
+      bindGlobalUnlockListeners() {
+        const handleWakeAudio = async () => {
+          if (this.muted) return;
+          const ctx = await this.ensureAudioReady();
+          if (ctx) {
+            this.unlockChannelPulse(ctx);
+          }
+        };
+
+        window.addEventListener('pointerdown', handleWakeAudio, { passive: true });
+        window.addEventListener('keydown', handleWakeAudio, { passive: true });
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            handleWakeAudio();
+          }
+        });
       }
 
       setMuted(val) {
@@ -116,67 +165,94 @@
         } catch (e) {}
       }
 
-      playTone(freq, type = 'sine', duration = 0.12, gainVal = 0.14, delay = 0, slideFreq = null) {
-        const ctx = this.ensureContext();
+      async playTone(freq, type = 'sine', duration = 0.12, gainVal = 0.14, delay = 0, slideFreq = null) {
+        const ctx = await this.ensureAudioReady();
         if (!ctx) return;
-        const now = ctx.currentTime + delay;
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = type;
-        osc.frequency.setValueAtTime(freq, now);
-        if (slideFreq) {
-          osc.frequency.exponentialRampToValueAtTime(slideFreq, now + duration);
-        }
-        gain.gain.setValueAtTime(0.001, now);
-        gain.gain.exponentialRampToValueAtTime(gainVal, now + 0.015);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now);
-        osc.stop(now + duration + 0.02);
+        try {
+          const now = ctx.currentTime + delay;
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = type;
+          osc.frequency.setValueAtTime(freq, now);
+          if (slideFreq) {
+            osc.frequency.exponentialRampToValueAtTime(slideFreq, now + duration);
+          }
+          gain.gain.setValueAtTime(0.001, now);
+          gain.gain.exponentialRampToValueAtTime(gainVal, now + 0.015);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now);
+          osc.stop(now + duration + 0.02);
+        } catch (e) {}
       }
 
       // Efek klik tombol 3D empuk
+      async playTap() {
+        await this.playTone(420, 'triangle', 0.08, 0.15, 0, 680);
+      }
+
       pop() {
-        this.playTone(420, 'triangle', 0.08, 0.15, 0, 680);
+        this.playTap();
       }
 
       // Efek memilih jawaban dengan pitch naik mengikuti combo berurutan
-      select(combo = 1) {
+      async playSelect(combo = 1) {
         const base = 480 + Math.min(combo, 8) * 45;
-        this.playTone(base, 'sine', 0.1, 0.15, 0, base * 1.25);
+        await this.playTone(base, 'sine', 0.1, 0.15, 0, base * 1.25);
         this.playTone(base * 1.25, 'triangle', 0.12, 0.12, 0.06);
       }
 
+      select(combo = 1) {
+        this.playSelect(combo);
+      }
+
       // Efek kartu Power-Up aktif
-      powerUp() {
+      async playPowerUp() {
+        await this.ensureAudioReady();
         const notes = [523.25, 659.25, 783.99, 1046.5];
         notes.forEach((n, idx) => {
           this.playTone(n, 'triangle', 0.14, 0.14, idx * 0.055);
         });
       }
 
+      powerUp() {
+        this.playPowerUp();
+      }
+
       // Efek detak halus 15 detik terakhir
+      async playTick(urgent = false) {
+        await this.playTone(urgent ? 920 : 740, 'sine', 0.055, 0.09, 0);
+      }
+
       tick(urgent = false) {
-        this.playTone(urgent ? 920 : 740, 'sine', 0.055, 0.09, 0);
+        this.playTick(urgent);
       }
 
-      // Fanfare hasil nilai tinggi
+      // Nada hasil nilai (fanfare untuk >= 70, penyemangat untuk < 70)
+      async playResult(isHigh = true) {
+        await this.ensureAudioReady();
+        if (isHigh) {
+          const seq = [
+            { f: 523.25, d: 0.13, t: 0 },
+            { f: 659.25, d: 0.13, t: 0.13 },
+            { f: 783.99, d: 0.13, t: 0.26 },
+            { f: 1046.5, d: 0.35, t: 0.39 }
+          ];
+          seq.forEach((s) => this.playTone(s.f, 'triangle', s.d, 0.16, s.t));
+        } else {
+          this.playTone(440, 'triangle', 0.16, 0.13, 0);
+          this.playTone(493.88, 'triangle', 0.16, 0.13, 0.15);
+          this.playTone(587.33, 'triangle', 0.26, 0.14, 0.3);
+        }
+      }
+
       fanfare() {
-        const seq = [
-          { f: 523.25, d: 0.13, t: 0 },
-          { f: 659.25, d: 0.13, t: 0.13 },
-          { f: 783.99, d: 0.13, t: 0.26 },
-          { f: 1046.5, d: 0.35, t: 0.39 }
-        ];
-        seq.forEach((s) => this.playTone(s.f, 'triangle', s.d, 0.16, s.t));
+        this.playResult(true);
       }
 
-      // Nada penyemangat jika nilai perlu ditingkatkan
       encourage() {
-        this.playTone(440, 'triangle', 0.16, 0.13, 0);
-        this.playTone(493.88, 'triangle', 0.16, 0.13, 0.15);
-        this.playTone(587.33, 'triangle', 0.26, 0.14, 0.3);
+        this.playResult(false);
       }
     }
 
@@ -926,12 +1002,14 @@ Mata Pelajaran: Bahasa Inggris | Kelas: II / Semester 1
         "}"
       ].join('\n');
 
-      const handleToggleMuteSfx = () => {
+      const handleToggleMuteSfx = async () => {
         const nextMuted = !sfxMuted;
         setSfxMuted(nextMuted);
         sfx.setMuted(nextMuted);
         if (!nextMuted) {
-          sfx.pop();
+          const ctx = await sfx.ensureAudioReady();
+          if (ctx) sfx.unlockChannelPulse(ctx);
+          sfx.playTap();
         }
       };
 
